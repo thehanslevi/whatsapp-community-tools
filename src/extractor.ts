@@ -1,7 +1,7 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
 import { config } from "./config";
 import { categories, getCategorySummary } from "./categories";
 import { BufferedMessage } from "./whatsapp";
+import { generateContentWithFallback } from "./gemini-client";
 
 export interface ExtractedEvent {
   name: string;
@@ -72,14 +72,8 @@ Valid category IDs: ${categories.map((c) => c.id).join(", ")}
 JSON array:`;
 }
 
-let geminiModel: any = null;
-function getModel() {
-  if (!geminiModel) {
-    const genAI = new GoogleGenerativeAI(config.geminiApiKey);
-    geminiModel = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
-  }
-  return geminiModel;
-}
+// Gemini calls flow through gemini-client.ts which handles primary→fallback
+// routing on 429 and retry-with-backoff for the (rare) both-rate-limited case.
 
 export async function extractEvents(
   messages: BufferedMessage[]
@@ -89,8 +83,7 @@ export async function extractEvents(
   const prompt = buildPrompt(messages);
 
   try {
-    const model = getModel();
-    const result = await model.generateContent(prompt);
+    const result = await generateContentWithFallback(prompt);
     const text = result.response.text();
 
     // Extract JSON from the response (handle markdown code blocks)

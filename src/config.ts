@@ -18,6 +18,10 @@ function parseJsonRecord(val: string | undefined): Record<string, string> {
 
 export const config = {
   geminiApiKey: process.env.GEMINI_API_KEY || "",
+  // Optional paid-tier fallback. When the free-tier primary returns 429,
+  // the gemini-client retries against this key. Configured as
+  // GEMINI_API_KEY_FALLBACK in .env.
+  geminiApiKeyFallback: process.env.GEMINI_API_KEY_FALLBACK || "",
   adminToken: process.env.ADMIN_TOKEN || crypto.randomBytes(32).toString("hex"),
   adminEmail: process.env.ADMIN_EMAIL || "",
   adminPassword: process.env.ADMIN_PASSWORD || "",
@@ -36,7 +40,8 @@ export const config = {
   airtableApiKey: process.env.AIRTABLE_API_KEY || "",
   airtableBaseId: process.env.AIRTABLE_BASE_ID || "",
   airtableTableId: process.env.AIRTABLE_TABLE_ID || "",
-  // Relationship app (optional — leave empty to disable)
+  // Relationship app (optional — set RELATIONSHIP_ENABLED=false to disable)
+  relationshipEnabled: (process.env.RELATIONSHIP_ENABLED || "true").toLowerCase() !== "false",
   groqApiKey: process.env.GROQ_API_KEY || "",
   assemblyAiApiKey: process.env.ASSEMBLYAI_API_KEY || "",
   relationshipChatName: process.env.RELATIONSHIP_CHAT_NAME || "",
@@ -49,6 +54,8 @@ export const config = {
   metacrisisAdjacentEventsChat: process.env.METACRISIS_ADJACENT_EVENTS_CHAT || "",
   // WhatsApp ID → display name overrides (JSON string in env)
   senderNameOverrides: parseJsonRecord(process.env.SENDER_NAME_OVERRIDES),
+  // Own WhatsApp phone number (used to guard against self-routing in @lid resolution)
+  selfPhone: process.env.SELF_PHONE || "17025762390",
   // Daily analysis/summary hour (0-23, local time)
   analysisHour: parseInt(process.env.ANALYSIS_HOUR || "0", 10),
 };

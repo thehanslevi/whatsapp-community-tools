@@ -1,49 +1,12 @@
-import { GoogleGenerativeAI, GenerateContentResult } from "@google/generative-ai";
-import { config } from "./config";
 import { ExtractedEvent } from "./extractor";
 import { EventStore, StoredEvent } from "./store";
+import { generateContentWithFallback } from "./gemini-client";
 
-let geminiModel: any = null;
-function getModel() {
-  if (!geminiModel) {
-    const genAI = new GoogleGenerativeAI(config.geminiApiKey);
-    geminiModel = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
-  }
-  return geminiModel;
-}
-
-// ── Rate-limited Gemini wrapper ──
-// Enforces a minimum interval between calls to stay within rate limits.
-let lastGeminiCall = 0;
-const MIN_GEMINI_INTERVAL = 2_000; // 2s between calls (Gemini has higher limits than Claude)
-
-async function rateLimitedGemini(
-  prompt: string,
-  retries = 3
-): Promise<string> {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    // Enforce minimum interval between calls
-    const now = Date.now();
-    const wait = MIN_GEMINI_INTERVAL - (now - lastGeminiCall);
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    lastGeminiCall = Date.now();
-
-    try {
-      const model = getModel();
-      const result: GenerateContentResult = await model.generateContent(prompt);
-      return result.response.text();
-    } catch (err: any) {
-      const status = err?.status || err?.httpStatusCode;
-      if (status === 429 && attempt < retries) {
-        const backoff = Math.min(30_000, 10_000 * (attempt + 1));
-        console.log(`[verifier] Rate limited (429), retrying in ${(backoff / 1000).toFixed(0)}s... (attempt ${attempt + 1}/${retries})`);
-        await new Promise((r) => setTimeout(r, backoff));
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw new Error("Rate limit retries exhausted");
+// Gemini calls flow through gemini-client.ts which handles primary→fallback
+// routing on 429 and retry-with-backoff for the (rare) both-rate-limited case.
+async function rateLimitedGemini(prompt: string): Promise<string> {
+  const result = await generateContentWithFallback(prompt);
+  return result.response.text();
 }
 
 /** Strip HTML tags and extract readable text from a page. */

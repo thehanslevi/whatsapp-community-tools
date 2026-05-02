@@ -1,15 +1,16 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
 import { config } from "../../config";
 import { MetacrisisStore, MetacrisisMessage, MetacrisisEvent } from "./store";
 import { fetchPageText } from "../../verifier";
+import { generateContentWithFallback } from "../../gemini-client";
 
-let geminiModel: any = null;
+// Gemini calls flow through gemini-client.ts which handles primary→fallback
+// routing on 429. Old getModel() shim retained as a thin wrapper so the
+// 6 call sites below don't need touching — model.generateContent maps to
+// the fallback-aware helper.
 function getModel() {
-  if (!geminiModel) {
-    const genAI = new GoogleGenerativeAI(config.geminiApiKey);
-    geminiModel = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
-  }
-  return geminiModel;
+  return {
+    generateContent: (prompt: string) => generateContentWithFallback(prompt),
+  };
 }
 
 // ── Helpers ──
