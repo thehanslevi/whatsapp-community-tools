@@ -507,6 +507,20 @@ main {
   background: rgba(255, 255, 255, 0.1);
 }
 
+/* Past events on the calendar — visible but greyed out so the calendar
+   shows historical context without competing with upcoming items. */
+.cal-day.is-past .day-number {
+  color: var(--text-dim);
+}
+.day-event-item.is-past {
+  opacity: 0.45;
+  filter: saturate(0.4);
+}
+.day-event-item.is-past:hover {
+  opacity: 0.85;
+  filter: saturate(0.7);
+}
+
 .day-event-item[data-category="somatic"]            { border-left-color: var(--cat-somatic); }
 .day-event-item[data-category="dance_movement"]     { border-left-color: var(--cat-dance_movement); }
 .day-event-item[data-category="systems_metacrisis"] { border-left-color: var(--cat-systems_metacrisis); }

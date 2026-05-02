@@ -84,7 +84,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 async function loadData() {
   try {
     const fetches = [
-      apiFetch("/api/events"),
+      // Pass ?all=true so the calendar can render past events greyed out.
+      // List/recent/category views still apply their own future-only client-side
+      // filter, so this change is transparent to them.
+      apiFetch("/api/events?all=true"),
       apiFetch("/api/categories"),
       apiFetch("/api/stats"),
       apiFetch("/api/events/recent?limit=15"),
@@ -1132,16 +1135,24 @@ function renderCalendar() {
 }
 
 function createCalDay(date, eventMap, otherMonth, isToday = false) {
+  // Past = strictly before today (not including today itself).
+  const todayKey = todayStr();
+  const dayKey = dateStr(date);
+  const isPast = dayKey < todayKey;
+
   const el = document.createElement("div");
-  el.className = "cal-day" + (otherMonth ? " other-month" : "") + (isToday ? " today" : "");
+  el.className =
+    "cal-day" +
+    (otherMonth ? " other-month" : "") +
+    (isToday ? " today" : "") +
+    (isPast ? " is-past" : "");
 
   const num = document.createElement("div");
   num.className = "day-number";
   num.textContent = date.getDate();
   el.appendChild(num);
 
-  const key = dateStr(date);
-  const events = eventMap[key] || [];
+  const events = eventMap[dayKey] || [];
 
   if (events.length > 0) {
     // Deduplicate by hash
@@ -1160,7 +1171,7 @@ function createCalDay(date, eventMap, otherMonth, isToday = false) {
 
     unique.slice(0, maxVisible).forEach((ev) => {
       const item = document.createElement("div");
-      item.className = "day-event-item";
+      item.className = "day-event-item" + (isPast ? " is-past" : "");
       item.dataset.category = ev.category;
       item.dataset.hash = ev.hash;
       item.textContent = ev.name;
