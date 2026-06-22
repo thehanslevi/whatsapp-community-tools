@@ -116,7 +116,64 @@ export function startServer(opts: ServerOptions): void {
     next();
   });
 
-  app.use(express.static(path.resolve(process.cwd(), "public")));
+  // Server-side meta tag injection per tenant — runs BEFORE static so link-
+  // preview scrapers (WhatsApp, iMessage, Slack, Twitter, etc.) see correct
+  // og:* and twitter:* metadata before JavaScript executes. Without this,
+  // scrapers fall back to the generic title and have no preview image.
+  const TENANT_META: Record<string, {
+    title: string;
+    description: string;
+    image: string;
+    themeColor: string;
+  }> = {
+    vonwong: {
+      title: "Von Wong NYC-Based Events",
+      description: "Curated NYC events scraped from WhatsApp groups across community, climate, somatic, dance, learning, and systems-change scenes.",
+      image: "/dear-crisis-logo.png", // fallback shared asset
+      themeColor: "#0f0f0f",
+    },
+    dearcrisis: {
+      title: "Dear Crisis Community Events Calendar",
+      description: "Events curated by the Dear Crisis community — gatherings, salons, and actions for people navigating the metacrisis together.",
+      image: "/dear-crisis-logo.png",
+      themeColor: "#5B0A0A",
+    },
+  };
+
+  const PUBLIC_DIR = path.resolve(process.cwd(), "public");
+  app.get(["/", "/index.html"], (req, res, next) => {
+    const tenantId: string = (req as any).tenant || "vonwong";
+    const meta = TENANT_META[tenantId] || TENANT_META.vonwong;
+    const host = (req.headers.host || "").split(":")[0].toLowerCase();
+    const origin = host ? `https://${host}` : "";
+
+    fs.readFile(path.join(PUBLIC_DIR, "index.html"), "utf8", (err, html) => {
+      if (err) return next();
+      const tags = [
+        `<meta name="description" content="${meta.description}">`,
+        `<meta property="og:type" content="website">`,
+        `<meta property="og:site_name" content="${meta.title}">`,
+        `<meta property="og:title" content="${meta.title}">`,
+        `<meta property="og:description" content="${meta.description}">`,
+        `<meta property="og:image" content="${origin}${meta.image}">`,
+        `<meta property="og:url" content="${origin}/">`,
+        `<meta name="twitter:card" content="summary_large_image">`,
+        `<meta name="twitter:title" content="${meta.title}">`,
+        `<meta name="twitter:description" content="${meta.description}">`,
+        `<meta name="twitter:image" content="${origin}${meta.image}">`,
+      ].join("\n  ");
+      // Inject before </head> and also force the <title> tag content for
+      // scrapers that read <title> directly. Tenant-aware client JS already
+      // overrides title on page paint for live browsing.
+      const injected = html
+        .replace(/<title>[^<]*<\/title>/i, `<title>${meta.title}</title>`)
+        .replace(/<meta name="theme-color"[^>]*>/i, `<meta name="theme-color" content="${meta.themeColor}">`)
+        .replace(/<\/head>/i, `  ${tags}\n</head>`);
+      res.type("html").send(injected);
+    });
+  });
+
+  app.use(express.static(PUBLIC_DIR));
 
   // Internal endpoints (no auth — localhost-only callers like openclaw hooks)
   if (opts.internalRouter) {
