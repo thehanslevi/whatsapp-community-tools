@@ -7,8 +7,34 @@ let recentEvents = [];
 let blockedGroups = new Set();
 let waConnected = null; // null = checking, true = connected, false = disconnected
 let lastDataFetch = null;
-let recentBannerCollapsed = false;
-let currentView = "calendar";
+// Default: collapsed for public viewers, expanded for admin. User toggle
+// persists in localStorage and overrides the default on subsequent loads.
+const _bannerPref = localStorage.getItem("recentBannerCollapsed");
+let recentBannerCollapsed = _bannerPref === null ? !isAdmin : _bannerPref === "1";
+console.log("[events-nyc] build 20260530b");
+
+// Default view by viewport: mobile gets agenda (discovery-first), desktop keeps
+// the calendar grid which is the long-standing landing experience there.
+let currentView =
+  typeof window !== "undefined" && window.innerWidth <= 600 ? "agenda" : "calendar";
+let agendaCategoryFilter = null; // null = All
+let agendaSelectedDay = null;    // null = bucket view; else YYYY-MM-DD = single-day mode
+
+// Sync DOM active classes with currentView immediately. Script tags are at the
+// end of body, so all elements are parsed by now. This avoids a flash of the
+// wrong view (HTML defaults Agenda active for mobile-first; desktop overrides
+// to Calendar here before loadData fires the first render).
+(function syncActiveView() {
+  if (typeof document === "undefined") return;
+  const cur = document.querySelector(".tab.active");
+  if (cur && cur.dataset.view === currentView) return;
+  document.querySelectorAll(".tab.active").forEach((t) => t.classList.remove("active"));
+  document.querySelectorAll(".view.active").forEach((v) => v.classList.remove("active"));
+  const tab = document.querySelector(`.tab[data-view="${currentView}"]`);
+  const view = document.getElementById(`view-${currentView}`);
+  if (tab) tab.classList.add("active");
+  if (view) view.classList.add("active");
+})();
 let calendarDate = new Date();
 let activeCategoryIndex = 0;
 let dashboardExpanded = false;
@@ -33,6 +59,10 @@ let geocodingAbort = false;
 // Keyboard focus state
 let focusedEventIndex = -1;
 let focusedEventCards = [];
+// Hash of the event currently shown in the detail modal. Used by
+// ArrowLeft/Right while modal is open to flip to neighbor event without
+// closing-and-reopening; set by showModal(), nulled when modal hides.
+let currentModalEventHash = null;
 
 // Swipe state
 let touchStartX = 0;
@@ -62,6 +92,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupCategorySwipe();
   setupCalCategorySwipe();
   setupModal();
+  setupDayEventsModal();
   setupDashboardPanel();
   setupKeyboard();
   setupKbHelp();
@@ -87,7 +118,7 @@ async function loadData() {
       // Pass ?all=true so the calendar can render past events greyed out.
       // List/recent/category views still apply their own future-only client-side
       // filter, so this change is transparent to them.
-      apiFetch("/api/events?all=true"),
+      apiFetch("/api/events?all=true&slim=true"),
       apiFetch("/api/categories"),
       apiFetch("/api/stats"),
       apiFetch("/api/events/recent?limit=15"),
@@ -136,6 +167,15 @@ async function loadData() {
 // ── Tabs ──
 
 function setupTabs() {
+  // Sync DOM active state with currentView (which may differ from the static
+  // active class in index.html on desktop, where we default back to Calendar).
+  document.querySelectorAll(".tab.active").forEach((t) => t.classList.remove("active"));
+  document.querySelectorAll(".view.active").forEach((v) => v.classList.remove("active"));
+  const initialTab = document.querySelector(`.tab[data-view="${currentView}"]`);
+  const initialView = document.getElementById(`view-${currentView}`);
+  if (initialTab) initialTab.classList.add("active");
+  if (initialView) initialView.classList.add("active");
+
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => {
       // Clear search if active
@@ -172,6 +212,7 @@ function switchToView(viewName) {
 
 function renderCurrentView() {
   switch (currentView) {
+    case "agenda": renderAgenda(); break;
     case "calendar": renderCalendar(); break;
     case "list": renderList(); break;
     case "categories": renderCategories(); break;
@@ -920,13 +961,29 @@ async function pollQrCode() {
 // ── Recent Events Banner (Calendar top) ──
 
 function setupRecentBanner() {
+  const banner = document.getElementById("recent-banner");
   const toggleBtn = document.getElementById("recent-banner-toggle");
-  toggleBtn.addEventListener("click", () => {
-    recentBannerCollapsed = !recentBannerCollapsed;
-    const banner = document.getElementById("recent-banner");
-    banner.classList.toggle("collapsed", recentBannerCollapsed);
-    toggleBtn.textContent = recentBannerCollapsed ? "Show" : "Hide";
+  const header = banner.querySelector(".recent-banner-header");
+
+  // Apply initial collapsed state from prefs/default.
+  banner.classList.toggle("collapsed", recentBannerCollapsed);
+  toggleBtn.textContent = recentBannerCollapsed ? "Show" : "Hide";
+
+  function setCollapsed(collapsed) {
+    recentBannerCollapsed = collapsed;
+    banner.classList.toggle("collapsed", collapsed);
+    toggleBtn.textContent = collapsed ? "Show" : "Hide";
+    localStorage.setItem("recentBannerCollapsed", collapsed ? "1" : "0");
+  }
+
+  toggleBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setCollapsed(!recentBannerCollapsed);
   });
+
+  // Whole header is the accordion handle.
+  header.addEventListener("click", () => setCollapsed(!recentBannerCollapsed));
+  header.style.cursor = "pointer";
 }
 
 function renderRecentBanner() {
@@ -1130,8 +1187,9 @@ function renderCalendar() {
     container.appendChild(createCalDay(d, eventMap, true));
   }
 
-  // Hide day detail
-  document.getElementById("cal-day-detail").classList.add("hidden");
+  // Close day-events popup when re-rendering month
+  const dayOverlay = document.getElementById("day-events-overlay");
+  if (dayOverlay) dayOverlay.classList.add("hidden");
 }
 
 function createCalDay(date, eventMap, otherMonth, isToday = false) {
@@ -1165,7 +1223,7 @@ function createCalDay(date, eventMap, otherMonth, isToday = false) {
       }
     });
 
-    const maxVisible = 5;
+    const maxVisible = window.innerWidth <= 600 ? 2 : 5;
     const eventsContainer = document.createElement("div");
     eventsContainer.className = "day-events";
 
@@ -1202,9 +1260,10 @@ function createCalDay(date, eventMap, otherMonth, isToday = false) {
 }
 
 function showDayDetail(date, events) {
-  const detail = document.getElementById("cal-day-detail");
-  const label = document.getElementById("cal-day-label");
-  const container = document.getElementById("cal-day-events");
+  const overlay = document.getElementById("day-events-overlay");
+  const label = document.getElementById("day-events-label");
+  const count = document.getElementById("day-events-count");
+  const container = document.getElementById("day-events-list");
 
   label.textContent = date.toLocaleDateString("en-US", {
     weekday: "long",
@@ -1212,7 +1271,6 @@ function showDayDetail(date, events) {
     day: "numeric",
   });
 
-  // Deduplicate
   const unique = [];
   const seen = new Set();
   events.forEach((ev) => {
@@ -1223,14 +1281,263 @@ function showDayDetail(date, events) {
   });
 
   if (unique.length === 0) {
-    container.innerHTML = '<p style="color: var(--text-dim); font-size: 14px;">No events on this day.</p>';
+    count.textContent = "";
+    container.innerHTML = '<p class="day-events-empty">No events on this day.</p>';
   } else {
+    count.textContent = `${unique.length} event${unique.length === 1 ? "" : "s"}`;
     container.innerHTML = unique.map(eventCardHTML).join("");
     attachCardListeners(container);
   }
 
-  detail.classList.remove("hidden");
+  overlay.classList.remove("hidden");
+  container.scrollTop = 0;
   updateFocusedCards();
+}
+
+function setupDayEventsModal() {
+  const overlay = document.getElementById("day-events-overlay");
+  if (!overlay) return;
+  document.getElementById("day-events-close").addEventListener("click", () => {
+    overlay.classList.add("hidden");
+  });
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) overlay.classList.add("hidden");
+  });
+}
+
+// ── Agenda View (mobile-first, time-bucketed discovery) ──
+
+// Assigns each upcoming event to exactly one bucket so users see "what's next"
+// instead of a grid that forces tap-to-reveal. Buckets in priority order:
+// Today → Tomorrow → This Weekend → Next Week → Later in <Month>.
+function agendaBucketFor(eventDateStr, today) {
+  if (eventDateStr < today) return null; // past
+
+  const t = new Date(today + "T00:00:00");
+  const e = new Date(eventDateStr + "T00:00:00");
+  const daysDiff = Math.round((e - t) / 86400000);
+
+  if (daysDiff === 0) return { key: "today", label: "Today", order: 0 };
+  if (daysDiff === 1) return { key: "tomorrow", label: "Tomorrow", order: 1 };
+
+  const tDow = t.getDay();   // 0=Sun..6=Sat
+  const eDow = e.getDay();
+
+  // "This Weekend" = upcoming Fri/Sat/Sun within ~6 days, excluding today/tomorrow.
+  if (daysDiff <= 6 && (eDow === 5 || eDow === 6 || eDow === 0)) {
+    return { key: "weekend", label: "This Weekend", order: 2 };
+  }
+
+  // "Next Week" = the calendar week (Mon-Sun) that starts after this one.
+  const daysToNextMon = ((8 - tDow) % 7) || 7;
+  if (daysDiff >= daysToNextMon && daysDiff < daysToNextMon + 7) {
+    return { key: "nextweek", label: "Next Week", order: 3 };
+  }
+
+  // Otherwise group by month. Order ensures stable chronological section sort.
+  const eYear = e.getFullYear();
+  const eMonth = e.getMonth();
+  const monthLabel = e.toLocaleDateString("en-US", { month: "long" });
+  const yearSuffix = eYear !== t.getFullYear() ? ` ${eYear}` : "";
+  return {
+    key: `month-${eYear}-${eMonth}`,
+    label: `Later in ${monthLabel}${yearSuffix}`,
+    order: 100 + eYear * 12 + eMonth,
+  };
+}
+
+function renderAgendaDayChips() {
+  const container = document.getElementById("agenda-day-chips");
+  if (!container) return;
+  const today = todayStr();
+  const t = new Date(today + "T00:00:00");
+
+  // 7-day strip starting today, plus "All" reset and a date-picker trigger.
+  const chips = [{ key: null, label: "All", small: false }];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(t.getTime() + i * 86400000);
+    const key = dateStr(d);
+    const wday = d.toLocaleDateString("en-US", { weekday: "short" });
+    let label;
+    if (i === 0) label = "Today";
+    else if (i === 1) label = "Tomorrow";
+    else label = `${wday} ${d.getDate()}`;
+    chips.push({ key, label });
+  }
+
+  // If the selected day is outside the visible strip (picker used to jump
+  // to e.g. next month), surface it as its own chip so the user can see what's
+  // active and tap to clear.
+  const selOutOfStrip =
+    agendaSelectedDay && !chips.some((c) => c.key === agendaSelectedDay);
+
+  let html = chips
+    .map((c) => {
+      const active = agendaSelectedDay === c.key ? " active" : "";
+      return `<button class="day-chip${active}" data-day="${c.key || ""}">${escapeHtml(c.label)}</button>`;
+    })
+    .join("");
+
+  if (selOutOfStrip) {
+    const d = new Date(agendaSelectedDay + "T00:00:00");
+    const label = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    html += `<button class="day-chip active" data-day="${agendaSelectedDay}">${escapeHtml(label)}</button>`;
+  }
+
+  // <label for=...> is the only reliable cross-browser trigger for the native
+  // date picker on iOS Safari. Programmatic showPicker()/click() on a hidden
+  // input does NOT open the picker on iOS (WebKit blocks native UI on invisible
+  // inputs). Tapping the label dispatches a real user-gesture click on the input,
+  // which always opens the picker.
+  html += `<label for="agenda-date-picker" class="day-chip day-chip-picker" role="button" tabindex="0" aria-label="Pick a date" title="Pick a date">&#x1F4C5;</label>`;
+
+  container.innerHTML = html;
+
+  container.querySelectorAll(".day-chip:not(.day-chip-picker)").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const day = chip.dataset.day || null;
+      // Tapping the active chip clears the selection (toggle).
+      agendaSelectedDay = day === agendaSelectedDay ? null : day;
+      renderAgenda();
+    });
+  });
+
+  const pickerLabel = container.querySelector(".day-chip-picker");
+  const picker = document.getElementById("agenda-date-picker");
+  if (pickerLabel && picker) {
+    // Prime the input value BEFORE the browser dispatches its synthetic click on
+    // the input (which happens after our handler runs). This ensures the picker
+    // opens centered on the currently selected date or today.
+    pickerLabel.addEventListener("click", () => {
+      picker.value = agendaSelectedDay || todayStr();
+    });
+    // The input is static in index.html so we wire 'change' once.
+    if (!picker.dataset.wired) {
+      picker.dataset.wired = "1";
+      picker.addEventListener("change", () => {
+        agendaSelectedDay = picker.value || null;
+        renderAgenda();
+      });
+    }
+  }
+}
+
+function renderAgendaChips() {
+  const container = document.getElementById("agenda-chips");
+  if (!container) return;
+  const chips = [{ id: null, name: "All", color: null }, ...categories.map((c) => ({ id: c.id, name: c.name, color: catColors[c.id] }))];
+  container.innerHTML = chips
+    .map((c) => {
+      const active = (agendaCategoryFilter === c.id) ? " active" : "";
+      const data = c.id ? ` data-cat="${c.id}"` : ' data-cat=""';
+      const style = c.color && active ? ` style="background:${c.color};border-color:${c.color}"` : "";
+      return `<button class="filter-chip${active}"${data}${style}>${escapeHtml(c.name)}</button>`;
+    })
+    .join("");
+  container.querySelectorAll(".filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const id = chip.dataset.cat || null;
+      agendaCategoryFilter = id === agendaCategoryFilter ? null : id;
+      renderAgenda();
+    });
+  });
+}
+
+function renderAgenda() {
+  renderAgendaDayChips();
+  renderAgendaChips();
+
+  const today = todayStr();
+  const content = document.getElementById("agenda-content");
+  const empty = document.getElementById("agenda-empty");
+
+  // ── Single-day mode ──
+  if (agendaSelectedDay) {
+    const day = agendaSelectedDay;
+    let events = allEvents.filter((e) => {
+      const start = e.date;
+      const end = e.endDate || e.date;
+      // Show events whose range contains the selected day (handles multi-day spans).
+      return start <= day && end >= day;
+    });
+    if (agendaCategoryFilter) events = events.filter((e) => e.category === agendaCategoryFilter);
+    const seen = new Set();
+    events = events.filter((e) => (seen.has(e.hash) ? false : (seen.add(e.hash), true)));
+    events.sort((x, y) => (x.startTime || "").localeCompare(y.startTime || ""));
+
+    if (events.length === 0) {
+      content.innerHTML = "";
+      empty.classList.remove("hidden");
+      return;
+    }
+    empty.classList.add("hidden");
+
+    const d = new Date(day + "T00:00:00");
+    const label = d.toLocaleDateString("en-US", {
+      weekday: "long", month: "long", day: "numeric",
+    });
+
+    content.innerHTML = `
+      <section class="agenda-section">
+        <div class="agenda-section-header">
+          <span class="agenda-section-label">${escapeHtml(label)}</span>
+          <span class="agenda-section-count">${events.length}</span>
+        </div>
+        <div class="agenda-section-cards">${events.map(eventCardHTML).join("")}</div>
+      </section>`;
+    attachCardListeners(content);
+    return;
+  }
+
+  // ── Bucket mode (default) ──
+  let events = allEvents.filter((e) => (e.endDate || e.date) >= today);
+  if (agendaCategoryFilter) events = events.filter((e) => e.category === agendaCategoryFilter);
+
+  // Dedupe by hash (defensive — DB occasionally returns dupes after re-scrape).
+  const seen = new Set();
+  events = events.filter((e) => (seen.has(e.hash) ? false : (seen.add(e.hash), true)));
+
+  if (events.length === 0) {
+    content.innerHTML = "";
+    empty.classList.remove("hidden");
+    return;
+  }
+  empty.classList.add("hidden");
+
+  // Group by bucket. For ongoing multi-day events (started before today, end >= today)
+  // anchor to today so they show under "Today" rather than getting dropped.
+  const buckets = new Map(); // key -> { label, order, events: [] }
+  for (const ev of events) {
+    const effective = ev.date < today ? today : ev.date;
+    const b = agendaBucketFor(effective, today);
+    if (!b) continue;
+    if (!buckets.has(b.key)) buckets.set(b.key, { label: b.label, order: b.order, events: [] });
+    buckets.get(b.key).events.push(ev);
+  }
+
+  const sorted = Array.from(buckets.values()).sort((a, b) => a.order - b.order);
+
+  // Sort events within each bucket chronologically.
+  for (const b of sorted) {
+    b.events.sort((x, y) => {
+      if (x.date !== y.date) return x.date.localeCompare(y.date);
+      return (x.startTime || "").localeCompare(y.startTime || "");
+    });
+  }
+
+  content.innerHTML = sorted
+    .map((b) => `
+      <section class="agenda-section" data-bucket="${escapeAttr(b.label)}">
+        <div class="agenda-section-header">
+          <span class="agenda-section-label">${escapeHtml(b.label)}</span>
+          <span class="agenda-section-count">${b.events.length}</span>
+        </div>
+        <div class="agenda-section-cards">${b.events.map(eventCardHTML).join("")}</div>
+      </section>
+    `)
+    .join("");
+
+  attachCardListeners(content);
 }
 
 // ── List View ──
@@ -1947,13 +2254,24 @@ function setupKeyboard() {
       e.preventDefault();
       return;
     }
+
+    // Event-modal navigation: ←/→ flip to neighbor event in the current view.
+    // Day-events popup is intentionally excluded — it has its own internal flow.
+    const eventModalOpen = !document.getElementById("modal-overlay").classList.contains("hidden");
+    if (eventModalOpen && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      navigateModal(e.key === "ArrowRight" ? 1 : -1);
+      e.preventDefault();
+      return;
+    }
+
     if ((isModalOpen() || kbHelpOpen) && e.key !== "Escape") return;
 
     switch (e.key) {
-      case "1": switchToView("calendar"); e.preventDefault(); break;
-      case "2": switchToView("list"); e.preventDefault(); break;
+      case "1": switchToView("agenda"); e.preventDefault(); break;
+      case "2": switchToView("calendar"); e.preventDefault(); break;
       case "3": switchToView("categories"); e.preventDefault(); break;
       case "4": switchToView("favorites"); e.preventDefault(); break;
+      case "5": switchToView("list"); e.preventDefault(); break;
       case "j":
       case "ArrowDown":
         navigateEvents(1);
@@ -2009,6 +2327,7 @@ function setupKeyboard() {
       case "Escape":
         if (isModalOpen()) {
           document.getElementById("modal-overlay").classList.add("hidden");
+          document.getElementById("day-events-overlay").classList.add("hidden");
           e.preventDefault();
         }
         break;
@@ -2117,7 +2436,12 @@ function openFocusedEvent() {
 }
 
 function isModalOpen() {
-  return !document.getElementById("modal-overlay").classList.contains("hidden");
+  const modal = document.getElementById("modal-overlay");
+  const dayPopup = document.getElementById("day-events-overlay");
+  return (
+    (modal && !modal.classList.contains("hidden")) ||
+    (dayPopup && !dayPopup.classList.contains("hidden"))
+  );
 }
 
 // ── Event Card HTML ──
@@ -2202,13 +2526,69 @@ function setupModal() {
   const overlay = document.getElementById("modal-overlay");
   document.getElementById("modal-close").addEventListener("click", () => {
     overlay.classList.add("hidden");
+    currentModalEventHash = null;
   });
   overlay.addEventListener("click", (e) => {
-    if (e.target === overlay) overlay.classList.add("hidden");
+    if (e.target === overlay) {
+      overlay.classList.add("hidden");
+      currentModalEventHash = null;
+    }
   });
 }
 
+/**
+ * Open the next/prev event's modal relative to the one currently shown.
+ * Order matches the active view's render order (sourced from focusedEventCards,
+ * which is .event-card[data-hash] elements inside .view.active). If the current
+ * event isn't in the active view's card list (e.g., modal was opened from a
+ * day-events popup that isn't yet replaced), refresh the snapshot before
+ * giving up.
+ */
+function navigateModal(direction) {
+  if (!currentModalEventHash) return;
+  if (focusedEventCards.length === 0) updateFocusedCards();
+  let idx = focusedEventCards.findIndex((c) => c.dataset.hash === currentModalEventHash);
+  if (idx < 0) {
+    // The active view changed since the modal opened — try refreshing the
+    // snapshot once and looking again. If still missing, no-op (the current
+    // event simply isn't part of this view; nothing to navigate to).
+    updateFocusedCards();
+    idx = focusedEventCards.findIndex((c) => c.dataset.hash === currentModalEventHash);
+    if (idx < 0) return;
+  }
+  const nextIdx = idx + direction;
+  if (nextIdx < 0 || nextIdx >= focusedEventCards.length) return; // edge — don't wrap
+  const nextHash = focusedEventCards[nextIdx].dataset.hash;
+  const ev = allEvents.find((e) => e.hash === nextHash);
+  if (!ev) return;
+  focusedEventIndex = nextIdx; // keep keyboard focus in sync for when modal closes
+  showModal(ev);
+}
+
 function showModal(event) {
+  // Track which event the modal is showing — used for ArrowLeft/Right
+  // navigation between neighbors in the current view.
+  if (event) currentModalEventHash = event.hash;
+
+  // Lazy-load sourceText for slim-loaded events. We strip it from the initial
+  // payload (it's ~87% of bytes) and only hydrate when the user opens detail.
+  if (event && event.sourceText === undefined) {
+    apiFetch(`/api/events/${event.hash}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((full) => {
+        if (!full) return;
+        const cached = allEvents.find((e) => e.hash === event.hash);
+        if (cached) {
+          cached.sourceText = full.sourceText;
+          if (!cached.description && full.description) cached.description = full.description;
+        }
+        // Only re-render if this same event modal is still open.
+        const modalOpen = !document.getElementById("modal-overlay").classList.contains("hidden");
+        if (modalOpen) showModal(cached || full);
+      })
+      .catch((err) => console.error("Failed to lazy-load event:", err));
+  }
+
   const cat = catMap[event.category];
   const catName = cat ? cat.name : event.category;
   const timeStr = event.startTime
