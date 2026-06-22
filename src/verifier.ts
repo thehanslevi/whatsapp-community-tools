@@ -9,9 +9,65 @@ async function rateLimitedGemini(prompt: string): Promise<string> {
   return result.response.text();
 }
 
+/**
+ * Extract structured event data from a page BEFORE stripping scripts.
+ * SPA event sites (Luma, Partiful, Eventbrite, etc.) render times in JavaScript
+ * — the times never appear in the visible text our htmlToText emits. We mine
+ * them from JSON-LD Event blocks, Open Graph event meta tags, and the embedded
+ * Next.js __NEXT_DATA__ payload (where Luma keeps start_at/end_at), then
+ * prepend a "[STRUCTURED EVENT DATA]" block so Gemini has the canonical times.
+ *
+ * Without this, ~18% of events (every Luma/SPA URL) silently saved as full-day.
+ */
+function extractStructuredEventData(html: string): string {
+  const fields = new Map<string, string>();
+
+  // 1. JSON-LD Event schema (Schema.org standard)
+  const ldBlocks = html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+  for (const m of ldBlocks) {
+    try {
+      const data = JSON.parse(m[1].trim());
+      const events = Array.isArray(data) ? data : [data];
+      for (const node of events) {
+        const t = node && (node["@type"] || node["type"]);
+        if (t === "Event" || (Array.isArray(t) && t.includes("Event"))) {
+          if (node.startDate && !fields.has("startDate")) fields.set("startDate", String(node.startDate));
+          if (node.endDate && !fields.has("endDate")) fields.set("endDate", String(node.endDate));
+          if (node.name && !fields.has("ldName")) fields.set("ldName", String(node.name));
+          if (node.location?.name && !fields.has("ldLocation")) fields.set("ldLocation", String(node.location.name));
+        }
+      }
+    } catch { /* malformed JSON-LD — skip */ }
+  }
+
+  // 2. Open Graph event meta (Facebook Events, some custom event pages)
+  const ogMatches = html.matchAll(/<meta\s+[^>]*?(?:property|name)=["'](event:[^"']+|og:start_time|og:end_time)["'][^>]*?content=["']([^"']+)["']/gi);
+  for (const m of ogMatches) {
+    if (!fields.has(m[1])) fields.set(m[1], m[2]);
+  }
+
+  // 3. Luma-style embedded state — start_at/end_at fields in any <script>
+  //    The fields appear multiple times (initial state + props); first ISO occurrence wins.
+  const lumaStart = html.match(/"start_at"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^"]*)"/);
+  const lumaEnd = html.match(/"end_at"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^"]*)"/);
+  const lumaTz = html.match(/"timezone"\s*:\s*"([A-Za-z_]+\/[A-Za-z_]+)"/);
+  if (lumaStart && !fields.has("start_at")) fields.set("start_at", lumaStart[1]);
+  if (lumaEnd && !fields.has("end_at")) fields.set("end_at", lumaEnd[1]);
+  if (lumaTz && !fields.has("timezone")) fields.set("timezone", lumaTz[1]);
+
+  if (fields.size === 0) return "";
+  const lines = ["[STRUCTURED EVENT DATA]"];
+  for (const [k, v] of fields) lines.push(`${k}: ${v}`);
+  lines.push("[END STRUCTURED DATA]", "");
+  return lines.join("\n");
+}
+
 /** Strip HTML tags and extract readable text from a page. */
 function htmlToText(html: string): string {
-  return html
+  // Mine structured data from scripts/meta BEFORE we strip them.
+  const structured = extractStructuredEventData(html);
+
+  const visible = html
     // Remove script/style blocks
     .replace(/<script[\s\S]*?<\/script>/gi, "")
     .replace(/<style[\s\S]*?<\/style>/gi, "")
@@ -32,6 +88,8 @@ function htmlToText(html: string): string {
     .replace(/[ \t]+/g, " ")
     .replace(/\n\s*\n/g, "\n")
     .trim();
+
+  return structured + visible;
 }
 
 /** Block requests to private/internal IPs to prevent SSRF. */
@@ -145,7 +203,7 @@ EXTRACTED EVENT (from WhatsApp message):
 PAGE CONTENT (from ${event.url}):
 ${pageText}
 
-TASK: Extract the CORRECT event details from the page content. The page is the authoritative source.
+TASK: Extract the CORRECT event details from the page content. The page is usually authoritative but may contain typos — cross-check.
 
 RULES:
 1. If the page clearly shows a different date than the extracted event, use the page's date.
@@ -155,6 +213,8 @@ RULES:
 5. For relative dates on the page, resolve to YYYY-MM-DD based on today (${today}).
 6. If the page doesn't contain clear event info (maybe it's a generic landing page), return the original values unchanged.
 7. All dates must be YYYY-MM-DD format. All times must be HH:MM in 24-hour format.
+8. DATE INTEGRITY: when the page mentions both a day-of-the-week ("Tuesday") and a calendar date ("June 12th"), verify they match for the relevant year. Pages sometimes have a typo in one of the two. If the WhatsApp-extracted date matches the day-of-the-week mentioned on the page (or vice versa) but the calendar date does not, the date is likely the typo — prefer the value that is internally consistent. If unresolvable, leave date unchanged ("changed": false).
+9. STRUCTURED DATA: when the page content begins with a "[STRUCTURED EVENT DATA]" block (extracted from JSON-LD, Open Graph, or embedded SPA state), treat those fields as authoritative for date/time/location. Convert ISO 8601 datetimes to YYYY-MM-DD + HH:MM and to the page's local timezone (or America/New_York if no timezone given). Set "changed": true whenever the structured data contributes a date, startTime, endTime, endDate, or location that wasn't present in the WhatsApp extraction — even if the WhatsApp date is unchanged.
 
 Respond with ONLY a JSON object (no markdown):
 {
