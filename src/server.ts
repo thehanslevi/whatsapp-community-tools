@@ -52,6 +52,7 @@ export interface ServerOptions {
   store: EventStore;
   statusChecker?: () => { whatsappConnected: boolean };
   qrCodeGetter?: () => string | null;
+  pairingCodeRequester?: (phoneNumber: string) => Promise<string>;
   backfillTrigger?: (hours: number) => Promise<number>;
   backfillProgressGetter?: () => BackfillProgress;
   // IndexedDB inspection/cleanup (runs inside Puppeteer page)
@@ -59,10 +60,12 @@ export interface ServerOptions {
   idbClean?: (opts: { dryRun?: boolean }) => Promise<any>;
   // App routers mounted under /api/<app> (admin-protected by default, or auth-level for guest+admin)
   appRouters?: { path: string; router: any; authLevel?: "admin" | "auth" }[];
+  // Internal router mounted without auth (localhost-only, e.g. openclaw hook endpoint)
+  internalRouter?: any;
 }
 
 export function startServer(opts: ServerOptions): void {
-  const { store, statusChecker, qrCodeGetter, backfillTrigger, backfillProgressGetter } = opts;
+  const { store, statusChecker, qrCodeGetter, pairingCodeRequester, backfillTrigger, backfillProgressGetter } = opts;
   const app = express();
   app.use(express.json({ limit: "2mb" }));
 
@@ -70,7 +73,26 @@ export function startServer(opts: ServerOptions): void {
   const allowedOrigins = new Set([
     "https://whatsapp-events-nyc.web.app",
     "https://whatsapp-events-nyc.firebaseapp.com",
+    "https://whatsapp.vonwongdaily.com",
+    "https://events.dearcrisis.com",
   ]);
+
+  // ── Tenant detection ─────────────────────────────────────────────────
+  // Map Host → tenant_id. Tenants share extraction + the events table but
+  // each maintains their own per-tenant block list (soft block: events still
+  // extract but are hidden from this tenant's UI). Default to "vonwong" so
+  // localhost dev, the Firebase preview, and any unmapped host behaves as
+  // the original site.
+  const HOST_TO_TENANT: Record<string, string> = {
+    "whatsapp.vonwongdaily.com": "vonwong",
+    "events.dearcrisis.com": "dearcrisis",
+  };
+  app.use((req, _res, next) => {
+    const host = (req.headers.host || "").split(":")[0].toLowerCase();
+    (req as any).tenant = HOST_TO_TENANT[host] || "vonwong";
+    next();
+  });
+
   app.use((req, res, next) => {
     const origin = req.headers.origin || "";
     let allowed = false;
@@ -90,11 +112,16 @@ export function startServer(opts: ServerOptions): void {
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
-    res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://whatsapp-events-nyc-production.up.railway.app https://whatsapp-events-nyc.web.app https://nominatim.openstreetmap.org; media-src 'self' blob:; img-src 'self' data:");
+    res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://whatsapp-events-nyc-production.up.railway.app https://whatsapp-events-nyc.web.app https://nominatim.openstreetmap.org; media-src 'self' blob:; img-src 'self' data: https:");
     next();
   });
 
   app.use(express.static(path.resolve(process.cwd(), "public")));
+
+  // Internal endpoints (no auth — localhost-only callers like openclaw hooks)
+  if (opts.internalRouter) {
+    app.use(opts.internalRouter);
+  }
 
   // ── Public endpoints (read-only, safe for anyone) ──
 
@@ -118,27 +145,62 @@ export function startServer(opts: ServerOptions): void {
     res.status(401).json({ error: "Invalid credentials." });
   });
 
-  // Connection status
+  // Connection status — extended with liveness signals so the dashboard can
+  // distinguish "system dead" from "no extractable events in recent messages."
   app.get("/api/status", (_req, res) => {
     const status = statusChecker ? statusChecker() : { whatsappConnected: false };
-    res.json({ ...status, serverTime: new Date().toISOString() });
+    let liveness = {
+      lastMessageProcessedAt: null as string | null,
+      lastEventExtractedAt: null as string | null,
+      messagesProcessedLastHour: 0,
+    };
+    let fragmentation = { phoneDupPairs: 0, nameDupPairs: 0 };
+    try {
+      liveness = store.getLivenessStats();
+      fragmentation = store.getFragmentationStats();
+    } catch {
+      // best-effort; status should never throw
+    }
+    res.json({
+      ...status,
+      serverTime: new Date().toISOString(),
+      ...liveness,
+      fragmentation,
+    });
   });
 
-  // Get all events
-  app.get("/api/events", (_req, res) => {
-    const events = store.getAllEvents();
-    res.json(events);
+  // Per-tenant filter: hide events whose source_chat is in this tenant's
+  // soft block list. Cheap — block lists are small (tens of entries).
+  const filterForTenant = (req: any, events: any[]) => {
+    const tenantId: string = req.tenant || "vonwong";
+    const blocked = new Set(store.getBlockedGroupsForTenant(tenantId));
+    if (blocked.size === 0) return events;
+    return events.filter((e) => !blocked.has(e.sourceChat));
+  };
+
+  // Get events (future by default, ?all=true for everything).
+  // ?slim=true strips sourceText (~87% of payload) — clients lazy-load the
+  // full record via GET /api/events/:hash when opening the detail modal.
+  app.get("/api/events", (req, res) => {
+    const raw = req.query.all === "true" ? store.getAllEvents() : store.getFutureEvents();
+    const events = filterForTenant(req, raw);
+    if (req.query.slim === "true") {
+      const slim = events.map(({ sourceText, ...rest }) => rest);
+      res.json(slim);
+    } else {
+      res.json(events);
+    }
   });
 
   // Get events by category
   app.get("/api/events/category/:category", (req, res) => {
-    const events = store.getEventsByCategory(req.params.category);
+    const events = filterForTenant(req, store.getEventsByCategory(req.params.category));
     res.json(events);
   });
 
   // Get favorites
-  app.get("/api/events/favorites", (_req, res) => {
-    const events = store.getFavorites();
+  app.get("/api/events/favorites", (req, res) => {
+    const events = filterForTenant(req, store.getFavorites());
     res.json(events);
   });
 
@@ -167,14 +229,28 @@ export function startServer(opts: ServerOptions): void {
   // Get recently added events
   app.get("/api/events/recent", (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 15, 1), 50);
-    const events = store.getRecentEvents(limit);
+    // Fetch a few extra to fill the limit after tenant filtering, then trim.
+    const raw = store.getRecentEvents(limit * 3);
+    const events = filterForTenant(req, raw).slice(0, limit);
     res.json(events);
   });
 
   // Get events by source group
   app.get("/api/events/group/:chatName", (req, res) => {
-    const events = store.getEventsByGroup(decodeURIComponent(req.params.chatName));
+    const events = filterForTenant(req, store.getEventsByGroup(decodeURIComponent(req.params.chatName)));
     res.json(events);
+  });
+
+  // Get a single full event (used to lazy-load sourceText when opening modal).
+  // Must be registered AFTER the more specific /api/events/* routes above so
+  // they win the matcher.
+  app.get("/api/events/:hash", (req, res) => {
+    const event = store.getEventByHash(req.params.hash as string);
+    if (event) {
+      res.json(event);
+    } else {
+      res.status(404).json({ error: "Event not found" });
+    }
   });
 
   // Backfill progress (public — frontend polls this for the progress bar)
@@ -183,11 +259,18 @@ export function startServer(opts: ServerOptions): void {
     res.json(progress);
   });
 
-  // Get dashboard stats
-  app.get("/api/stats", (_req, res) => {
-    const groupStats = store.getGroupStats();
+  // Get dashboard stats. Marks each group with whether it's blocked for the
+  // current tenant so the dashboard's group-management UI reflects that
+  // tenant's view, not the global one.
+  app.get("/api/stats", (req, res) => {
+    const tenantId: string = (req as any).tenant || "vonwong";
+    const blocked = new Set(store.getBlockedGroupsForTenant(tenantId));
+    const groupStats = store.getGroupStats().map((g: any) => ({
+      ...g,
+      blocked: blocked.has(g.chatName),
+    }));
     const totalStats = store.getTotalStats();
-    res.json({ ...totalStats, groups: groupStats });
+    res.json({ ...totalStats, tenant: tenantId, groups: groupStats });
   });
 
   // ── Admin endpoints (require token) ──
@@ -206,23 +289,52 @@ export function startServer(opts: ServerOptions): void {
     res.json({ qr });
   });
 
-  // Get blocked groups
-  app.get("/api/groups/blocked", requireAdmin, (_req, res) => {
-    res.json(store.getBlockedGroups());
+  // Request pairing code (alternative to QR)
+  app.post("/api/pairing-code", requireAdmin, async (req, res) => {
+    const { phoneNumber } = req.body as { phoneNumber?: string };
+    if (!phoneNumber) {
+      res.status(400).json({ error: "phoneNumber required (e.g. '17025762390')" });
+      return;
+    }
+    if (!pairingCodeRequester) {
+      res.status(503).json({ error: "Pairing code not available" });
+      return;
+    }
+    try {
+      const code = await pairingCodeRequester(phoneNumber);
+      res.json({ code });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || String(err) });
+    }
   });
 
-  // Block a group
+  // Get blocked groups — scoped to the current tenant.
+  // (Each tenant maintains an independent block list; the global hard block
+  // table at store.getBlockedGroups() is admin-only via ?global=true.)
+  app.get("/api/groups/blocked", requireAdmin, (req, res) => {
+    if (req.query.global === "true") {
+      res.json(store.getBlockedGroups());
+      return;
+    }
+    const tenantId: string = (req as any).tenant || "vonwong";
+    res.json(store.getBlockedGroupsForTenant(tenantId));
+  });
+
+  // Block a group for the current tenant (soft block — event still extracts
+  // for other tenants and stays in the DB).
   app.post("/api/groups/:chatName/block", requireAdmin, (req, res) => {
     const chatName = decodeURIComponent(req.params.chatName as string);
-    store.blockGroup(chatName);
-    res.json({ chatName, blocked: true });
+    const tenantId: string = (req as any).tenant || "vonwong";
+    store.blockGroupForTenant(tenantId, chatName);
+    res.json({ chatName, tenant: tenantId, blocked: true });
   });
 
-  // Unblock a group
+  // Unblock a group for the current tenant.
   app.delete("/api/groups/:chatName/block", requireAdmin, (req, res) => {
     const chatName = decodeURIComponent(req.params.chatName as string);
-    store.unblockGroup(chatName);
-    res.json({ chatName, blocked: false });
+    const tenantId: string = (req as any).tenant || "vonwong";
+    store.unblockGroupForTenant(tenantId, chatName);
+    res.json({ chatName, tenant: tenantId, blocked: false });
   });
 
   // Export all data (for syncing to another instance) — strip message bodies
@@ -233,7 +345,6 @@ export function startServer(opts: ServerOptions): void {
       message_id: m.message_id,
       chat_name: m.chat_name,
       timestamp: m.timestamp,
-      body: m.body,
     }));
     res.json({ events, blockedGroups, processedMessages });
   });

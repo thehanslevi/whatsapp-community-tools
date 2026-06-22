@@ -2,16 +2,40 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Von Wong NYC-Based Events scrapped from WhatsApp</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0f0f0f">
+  <title>Von Wong NYC-Based Events scraped from WhatsApp</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📅</text></svg>">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=20260622">
+  <script>
+    // Tenant-aware branding. Runs before <body> renders so the swap is
+    // visible on first paint. Server-side filtering is bound to the same
+    // host header — see src/server.ts HOST_TO_TENANT.
+    (function () {
+      var h = (location.hostname || "").toLowerCase();
+      if (h === "events.dearcrisis.com") {
+        document.documentElement.dataset.tenant = "dearcrisis";
+        document.title = "Dear Crisis — NYC Events";
+        // theme-color (browser chrome) — Dear Crisis red
+        var tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute("content", "#5B0A0A");
+        // favicon — pigeon
+        var fav = document.querySelector('link[rel="icon"]');
+        if (fav) {
+          fav.setAttribute("type", "image/png");
+          fav.setAttribute("href", "/dear-crisis-logo.png");
+        }
+      } else {
+        document.documentElement.dataset.tenant = "vonwong";
+      }
+    })();
+  </script>
   <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.1/build/qrcode.min.js"></script>
 </head>
 <body>
   <header>
     <a href="/hub.html" style="color:#4fc3f7;text-decoration:none;font-size:13px;margin-right:8px;flex-shrink:0">&larr; Hub</a>
-    <h1>NYC Events <span class="kb-hint" title="Keys: 1-4 tabs, j/k navigate, f fav, Enter open, d dashboard">&#x2328;</span>
+    <h1><span class="brand-mark"></span><span class="brand-title">NYC Events</span> <span class="kb-hint" title="Keys: 1-5 tabs, j/k navigate, f fav, Enter open, d dashboard">&#x2328;</span>
       <span id="wa-status" class="wa-status disconnected" title="WhatsApp: checking...">
         <span class="wa-dot"></span>
         <span class="wa-label">Checking...</span>
@@ -24,10 +48,11 @@
       <button id="logout-btn" class="logout-btn hidden" title="Logout">Logout</button>
     </h1>
     <nav id="view-tabs">
-      <button class="tab active" data-view="calendar">Calendar</button>
-      <button class="tab" data-view="list">List</button>
+      <button class="tab active" data-view="agenda">Agenda</button>
+      <button class="tab" data-view="calendar">Calendar</button>
       <button class="tab" data-view="categories">Categories</button>
       <button class="tab" data-view="favorites">Favorites</button>
+      <button class="tab" data-view="list">List</button>
     </nav>
     <div class="search-bar">
       <input type="text" id="search-input" placeholder="Search events by name, location, group, theme..." autocomplete="off">
@@ -56,8 +81,17 @@
       <div id="search-events" class="event-list"></div>
       <div id="search-empty" class="empty-state hidden">No events match your search.</div>
     </section>
+    <!-- Agenda View (default — discovery-first, time-bucketed) -->
+    <section id="view-agenda" class="view active">
+      <div id="agenda-day-chips" class="filter-chips-row day-chips-row" aria-label="Jump to day"></div>
+      <input type="date" id="agenda-date-picker" class="hidden-date-input" aria-label="Pick a date">
+      <div id="agenda-chips" class="filter-chips-row" role="tablist" aria-label="Filter events by category"></div>
+      <div id="agenda-content" class="agenda-content"></div>
+      <div id="agenda-empty" class="empty-state hidden">No upcoming events match this filter.</div>
+    </section>
+
     <!-- Calendar View -->
-    <section id="view-calendar" class="view active">
+    <section id="view-calendar" class="view">
       <!-- Backfill Progress Bar -->
       <div id="backfill-progress" class="backfill-progress hidden">
         <div class="backfill-progress-header">
@@ -127,10 +161,6 @@
           <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
         </div>
         <div id="cal-days" class="calendar-days"></div>
-      </div>
-      <div id="cal-day-detail" class="day-detail hidden">
-        <h3 id="cal-day-label"></h3>
-        <div id="cal-day-events"></div>
       </div>
     </section>
 
@@ -210,10 +240,11 @@
       <div class="kb-help-grid">
         <div class="kb-help-section">
           <h3>Navigation</h3>
-          <div class="kb-row"><kbd>1</kbd><span>Calendar view</span></div>
-          <div class="kb-row"><kbd>2</kbd><span>List view</span></div>
+          <div class="kb-row"><kbd>1</kbd><span>Agenda view</span></div>
+          <div class="kb-row"><kbd>2</kbd><span>Calendar view</span></div>
           <div class="kb-row"><kbd>3</kbd><span>Categories view</span></div>
           <div class="kb-row"><kbd>4</kbd><span>Favorites view</span></div>
+          <div class="kb-row"><kbd>5</kbd><span>List view</span></div>
         </div>
         <div class="kb-help-section">
           <h3>Events</h3>
@@ -245,6 +276,21 @@
       </div>
       <p id="qr-waiting" class="qr-waiting">Waiting for QR code...</p>
       <p id="qr-expired" class="qr-expired hidden">QR code expired. Waiting for a new one...</p>
+      <hr style="margin:1.2em 0;border:none;border-top:1px solid #333">
+      <button id="phone-pair-btn" class="phone-pair-btn">📱 Request Phone Code</button>
+      <p id="phone-pair-result" class="phone-pair-result hidden"></p>
+    </div>
+  </div>
+
+  <!-- Day events popup (calendar day click) -->
+  <div id="day-events-overlay" class="modal-overlay hidden">
+    <div class="modal day-events-modal">
+      <div class="day-events-header">
+        <h2 id="day-events-label"></h2>
+        <button id="day-events-close" class="modal-close" aria-label="Close">&times;</button>
+      </div>
+      <div id="day-events-count" class="day-events-count"></div>
+      <div id="day-events-list" class="day-events-list"></div>
     </div>
   </div>
 
@@ -295,7 +341,7 @@
       <button id="kb-persistent-dismiss" class="kb-persistent-dismiss" title="Dismiss">&times;</button>
     </div>
     <div class="kb-persistent-body">
-      <div class="kb-p-row"><kbd>1</kbd>-<kbd>4</kbd> <span>Views</span></div>
+      <div class="kb-p-row"><kbd>1</kbd>-<kbd>5</kbd> <span>Views</span></div>
       <div class="kb-p-row"><kbd>j</kbd><kbd>k</kbd> <span>Nav events</span></div>
       <div class="kb-p-row"><kbd>&larr;</kbd><kbd>&rarr;</kbd> <span>Categories</span></div>
       <div class="kb-p-row"><kbd>Enter</kbd> <span>Open</span></div>
@@ -306,7 +352,7 @@
     </div>
   </div>
 
-  <script src="shared.js"></script>
-  <script src="app.js"></script>
+  <script src="shared.js?v=20260530b"></script>
+  <script src="app.js?v=20260530b"></script>
 </body>
 </html>

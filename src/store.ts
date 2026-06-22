@@ -91,12 +91,53 @@ export class EventStore extends BaseStore {
       );
     `);
 
+    // Per-tenant block list (soft block — events still extracted, just hidden
+    // from the tenant's UI). Distinct from blocked_groups, which is the global
+    // hard block applied at ingestion to save Gemini quota on junk groups.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tenant_blocked_groups (
+        tenant_id TEXT NOT NULL,
+        chat_name TEXT NOT NULL,
+        blocked_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (tenant_id, chat_name)
+      );
+    `);
+
     // Migrate: add body column if missing (existing DBs)
     try { this.db.exec("ALTER TABLE processed_messages ADD COLUMN body TEXT DEFAULT ''"); } catch {}
     // Migrate: add source_text column if missing
     try { this.db.exec("ALTER TABLE events ADD COLUMN source_text TEXT DEFAULT ''"); } catch {}
     // Migrate: add airtable_record_id column if missing
     try { this.db.exec("ALTER TABLE events ADD COLUMN airtable_record_id TEXT"); } catch {}
+
+    // Add indexes for common query patterns
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_events_date ON events(date);
+      CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
+      CREATE INDEX IF NOT EXISTS idx_events_source_chat ON events(source_chat);
+      CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);
+      CREATE INDEX IF NOT EXISTS idx_processed_messages_timestamp ON processed_messages(timestamp);
+      CREATE INDEX IF NOT EXISTS idx_tenant_blocked_groups_tenant ON tenant_blocked_groups(tenant_id);
+    `);
+
+    // Seed tenant block lists with the current global blocks for both known
+    // tenants, on first migration. Behaves identical to the global view at
+    // launch; tenant admins can diverge from here. Idempotent — only inserts
+    // for tenants that have no rows yet.
+    const knownTenants = ["vonwong", "dearcrisis"];
+    for (const t of knownTenants) {
+      const has = this.db
+        .prepare("SELECT 1 FROM tenant_blocked_groups WHERE tenant_id = ? LIMIT 1")
+        .get(t);
+      if (!has) {
+        this.db
+          .prepare(
+            "INSERT OR IGNORE INTO tenant_blocked_groups (tenant_id, chat_name) " +
+              "SELECT ?, chat_name FROM blocked_groups"
+          )
+          .run(t);
+      }
+    }
   }
 
   private prepareStatements() {
@@ -119,6 +160,70 @@ export class EventStore extends BaseStore {
 
   markMessageProcessed(messageId: string, chatName: string, timestamp: number, body: string) {
     this.stmts.markMessageProcessed.run(messageId, chatName, body, timestamp);
+  }
+
+  /** Liveness stats for /api/status — distinguishes "system silent" from "no extractable events". */
+  getLivenessStats(): {
+    lastMessageProcessedAt: string | null;
+    lastEventExtractedAt: string | null;
+    messagesProcessedLastHour: number;
+  } {
+    const m = this.db.prepare(`SELECT MAX(processed_at) as t FROM processed_messages`).get() as { t: string | null };
+    const e = this.db.prepare(`SELECT MAX(created_at) as t FROM events`).get() as { t: string | null };
+    const h = this.db.prepare(
+      `SELECT COUNT(*) as c FROM processed_messages WHERE processed_at > datetime('now','-1 hour')`,
+    ).get() as { c: number };
+    return {
+      lastMessageProcessedAt: m?.t ?? null,
+      lastEventExtractedAt: e?.t ?? null,
+      messagesProcessedLastHour: h?.c ?? 0,
+    };
+  }
+
+  /**
+   * Fragmentation counts for /api/status. Cached at 60s TTL so the
+   * status endpoint stays cheap even when polled aggressively.
+   *
+   * - phoneDupPairs: contacts sharing a non-empty phone_normalized.
+   *   These are HIGH-CONFIDENCE — same phone = same person almost always.
+   * - nameDupPairs: contacts sharing a non-empty name. Lower confidence
+   *   (two real people can share a name); useful as a soft signal.
+   */
+  private fragCache: { at: number; phoneDupPairs: number; nameDupPairs: number } | null = null;
+  private static FRAG_TTL_MS = 60 * 1000;
+
+  getFragmentationStats(): { phoneDupPairs: number; nameDupPairs: number } {
+    const now = Date.now();
+    if (this.fragCache && now - this.fragCache.at < EventStore.FRAG_TTL_MS) {
+      return {
+        phoneDupPairs: this.fragCache.phoneDupPairs,
+        nameDupPairs: this.fragCache.nameDupPairs,
+      };
+    }
+    let phoneDupPairs = 0;
+    let nameDupPairs = 0;
+    try {
+      const p = this.db.prepare(`
+        SELECT COUNT(*) as c FROM (
+          SELECT phone_normalized FROM friends_contacts
+           WHERE phone_normalized != '' AND COALESCE(hidden,0) = 0
+           GROUP BY phone_normalized HAVING COUNT(*) > 1
+        )
+      `).get() as { c: number };
+      phoneDupPairs = p?.c ?? 0;
+      const n = this.db.prepare(`
+        SELECT COUNT(*) as c FROM (
+          SELECT name FROM friends_contacts
+           WHERE name != '' AND COALESCE(hidden,0) = 0
+           GROUP BY name HAVING COUNT(*) > 1
+        )
+      `).get() as { c: number };
+      nameDupPairs = n?.c ?? 0;
+    } catch {
+      // best-effort
+    }
+    this.fragCache = { at: now, phoneDupPairs, nameDupPairs };
+    return { phoneDupPairs, nameDupPairs };
   }
 
   static hashEvent(name: string, date: string, location: string): string {
@@ -235,6 +340,13 @@ export class EventStore extends BaseStore {
     return rows.map(this.mapRow);
   }
 
+  getEventByHash(hash: string): StoredEvent | null {
+    const row = this.db
+      .prepare("SELECT * FROM events WHERE hash = ?")
+      .get(hash) as any;
+    return row ? this.mapRow(row) : null;
+  }
+
   getEventsByCategory(category: string): StoredEvent[] {
     const rows = this.db
       .prepare("SELECT * FROM events WHERE category = ? ORDER BY date ASC, start_time ASC")
@@ -292,6 +404,41 @@ export class EventStore extends BaseStore {
     const rows = this.db
       .prepare("SELECT chat_name FROM blocked_groups ORDER BY blocked_at DESC")
       .all() as any[];
+    return rows.map((r) => r.chat_name);
+  }
+
+  // ── Per-tenant soft block list ──────────────────────────────────────────
+  blockGroupForTenant(tenantId: string, chatName: string): void {
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO tenant_blocked_groups (tenant_id, chat_name) VALUES (?, ?)"
+      )
+      .run(tenantId, chatName);
+  }
+
+  unblockGroupForTenant(tenantId: string, chatName: string): void {
+    this.db
+      .prepare(
+        "DELETE FROM tenant_blocked_groups WHERE tenant_id = ? AND chat_name = ?"
+      )
+      .run(tenantId, chatName);
+  }
+
+  isGroupBlockedForTenant(tenantId: string, chatName: string): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT 1 FROM tenant_blocked_groups WHERE tenant_id = ? AND chat_name = ?"
+      )
+      .get(tenantId, chatName);
+    return !!row;
+  }
+
+  getBlockedGroupsForTenant(tenantId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT chat_name FROM tenant_blocked_groups WHERE tenant_id = ? ORDER BY blocked_at DESC"
+      )
+      .all(tenantId) as any[];
     return rows.map((r) => r.chat_name);
   }
 
