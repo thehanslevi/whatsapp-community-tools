@@ -600,6 +600,45 @@ export function startServer(opts: ServerOptions): void {
     console.log(`[airtable-sync] Done! Synced ${results.length}/${unsynced.length} events.`);
   });
 
+  // Airtable RE-PUSH — overwrite existing Airtable records with the current
+  // SQLite state. Use when local changes happened outside updateEvent() (e.g.,
+  // the repair-all-day-events script wrote raw SQL bypassing the auto-sync).
+  // Idempotent; safe to run repeatedly. Rate-limited to 5 req/s.
+  app.post("/api/airtable-repush", requireAdmin, async (req, res) => {
+    if (!config.airtableApiKey || !config.airtableBaseId || !config.airtableTableId) {
+      res.status(503).json({ error: "Airtable not configured." });
+      return;
+    }
+
+    // Optional filter: ?hashes=h1,h2,h3 to scope the push.
+    const hashFilter: Set<string> | null = req.query.hashes
+      ? new Set(String(req.query.hashes).split(",").filter(Boolean))
+      : null;
+
+    let events = store.getEventsWithAirtableId();
+    if (hashFilter) events = events.filter((e) => hashFilter.has(e.hash));
+    if (events.length === 0) {
+      res.json({ message: "No events with Airtable record IDs to repush.", repushed: 0 });
+      return;
+    }
+
+    console.log(`[airtable-repush] Repushing ${events.length} events to Airtable...`);
+    res.json({ message: `Repushing ${events.length} events to Airtable in background.`, target: events.length });
+
+    const { airtableUpdate, toAirtableFields } = await import("./airtable");
+    let ok = 0;
+    let fail = 0;
+    for (const ev of events) {
+      const recordId = (ev as any).airtableRecordId || (ev as any).airtable_record_id;
+      if (!recordId) continue;
+      const ok_ = await airtableUpdate(recordId, toAirtableFields(ev));
+      if (ok_) ok++; else fail++;
+      // 250ms between PATCHes — Airtable rate limit is 5 req/s per base
+      await new Promise((r) => setTimeout(r, 220));
+    }
+    console.log(`[airtable-repush] Done! Updated ${ok}/${events.length} (${fail} failed).`);
+  });
+
   // Seed sample events for testing the UI
   app.post("/api/seed", requireAdmin, (_req, res) => {
     const today = new Date();

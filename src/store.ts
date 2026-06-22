@@ -25,6 +25,7 @@ export interface StoredEvent {
   sourceText: string;
   favorited: boolean;
   createdAt: string;
+  airtableRecordId?: string | null;
 }
 
 export interface GroupStats {
@@ -545,6 +546,7 @@ export class EventStore extends BaseStore {
       sourceText: row.source_text || "",
       favorited: !!row.favorited,
       createdAt: row.created_at,
+      airtableRecordId: row.airtable_record_id || null,
     };
   }
 
@@ -554,6 +556,16 @@ export class EventStore extends BaseStore {
   }
 
   /** Get all events that haven't been synced to Airtable yet. */
+  /** Returns events that have an Airtable record (created previously), used to
+   *  push the current SQLite state back to Airtable when local data changed
+   *  outside the normal updateEvent() path (e.g., the repair script's raw SQL). */
+  getEventsWithAirtableId(): StoredEvent[] {
+    const rows = this.db
+      .prepare("SELECT * FROM events WHERE airtable_record_id IS NOT NULL AND airtable_record_id != '' ORDER BY date ASC")
+      .all() as any[];
+    return rows.map(this.mapRow);
+  }
+
   getEventsWithoutAirtableId(): StoredEvent[] {
     const rows = this.db
       .prepare("SELECT * FROM events WHERE airtable_record_id IS NULL OR airtable_record_id = '' ORDER BY date ASC")
