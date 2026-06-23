@@ -10,6 +10,42 @@ import {
   AirtableEventFields,
 } from "./airtable";
 
+/** Treat empty strings as missing for the purpose of "did we already have this?". */
+function hasValue(v: any): boolean {
+  if (v === null || v === undefined) return false;
+  if (typeof v === "string") return v.trim().length > 0;
+  return true;
+}
+
+/**
+ * Compare an existing event with new fields and return only the fields that
+ * should be written back. Fills in empty values and prefers strictly longer
+ * descriptions; everything else is kept as-is. Used by saveEvent when a
+ * duplicate (same name + date) is detected — instead of inserting a
+ * second row we patch the original.
+ */
+function mergeEventFields(existing: any, incoming: {
+  startTime?: string | null; endTime?: string | null; endDate?: string | null;
+  location?: string | null; description?: string | null; url?: string | null;
+}): {
+  startTime?: string | null; endTime?: string | null; endDate?: string | null;
+  location?: string | null; url?: string | null; description?: string | null;
+} {
+  const out: any = {};
+  if (!hasValue(existing.startTime) && hasValue(incoming.startTime)) out.startTime = incoming.startTime;
+  if (!hasValue(existing.endTime) && hasValue(incoming.endTime)) out.endTime = incoming.endTime;
+  if (!hasValue(existing.endDate) && hasValue(incoming.endDate)) out.endDate = incoming.endDate;
+  if (!hasValue(existing.location) && hasValue(incoming.location)) out.location = incoming.location;
+  if (!hasValue(existing.url) && hasValue(incoming.url)) out.url = incoming.url;
+  // Prefer a longer description as "more complete" (heuristic; LLM
+  // sometimes returns a one-liner the first time, then a fuller blurb
+  // when a second message provides more context).
+  const existingDesc = String(existing.description || "");
+  const incomingDesc = String(incoming.description || "");
+  if (incomingDesc.length > existingDesc.length + 20) out.description = incomingDesc;
+  return out;
+}
+
 export interface StoredEvent {
   hash: string;
   name: string;
@@ -104,6 +140,24 @@ export class EventStore extends BaseStore {
       );
     `);
 
+    // Curated event registry — maps an external curator (e.g., the Dear Crisis
+    // Luma calendar) to canonical URLs. When an event in `events` has a URL
+    // matching a row here, the API tags it as curated so the frontend can
+    // render a highlight (pigeon glow). Populated by scripts/fetch-curated-luma.cjs
+    // and refreshed periodically. Many-to-many: one event can be curated by
+    // multiple sources.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS curated_events (
+        source TEXT NOT NULL,
+        luma_event_id TEXT,
+        url TEXT NOT NULL,
+        name TEXT,
+        starts_at TEXT,
+        added_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (source, url)
+      );
+    `);
+
     // Migrate: add body column if missing (existing DBs)
     try { this.db.exec("ALTER TABLE processed_messages ADD COLUMN body TEXT DEFAULT ''"); } catch {}
     // Migrate: add source_text column if missing
@@ -119,6 +173,7 @@ export class EventStore extends BaseStore {
       CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);
       CREATE INDEX IF NOT EXISTS idx_processed_messages_timestamp ON processed_messages(timestamp);
       CREATE INDEX IF NOT EXISTS idx_tenant_blocked_groups_tenant ON tenant_blocked_groups(tenant_id);
+      CREATE INDEX IF NOT EXISTS idx_curated_events_url ON curated_events(url);
     `);
 
     // Seed tenant block lists with the current global blocks for both known
@@ -237,6 +292,17 @@ export class EventStore extends BaseStore {
     return !!this.stmts.isEventDuplicate.get(hash);
   }
 
+  /** Find an existing event matching name (case-insensitive) + date. Used by
+   *  saveEvent for fuzzy pre-insert dedup; location is intentionally ignored
+   *  because the most common duplicate pattern is the same event posted twice
+   *  with one mention missing the location. */
+  findEventByNameDate(name: string, date: string): StoredEvent | null {
+    const row = this.db
+      .prepare("SELECT * FROM events WHERE lower(name) = lower(?) AND date = ? LIMIT 1")
+      .get(name, date) as any;
+    return row ? this.mapRow(row) : null;
+  }
+
   saveEvent(
     name: string,
     date: string,
@@ -251,14 +317,50 @@ export class EventStore extends BaseStore {
     sourceMessageId: string,
     sourceText: string
   ) {
+    // QUALITY GATE: only accept events with a registration/info URL AND a
+    // specific start time. Text-only "come to this thing tonight" mentions
+    // are noisy and unverifiable — the calendar's value is in the linkable,
+    // attendable events. Logged so the operator can audit what's being
+    // dropped.
+    const urlClean = (url || "").trim();
+    if (!urlClean) {
+      console.log(`[save] reject "${name}" on ${date} from "${sourceChat}" — no URL`);
+      return;
+    }
+    if (!startTime || !startTime.trim()) {
+      console.log(`[save] reject "${name}" on ${date} from "${sourceChat}" — no start time`);
+      return;
+    }
+
+    // PRE-INSERT DEDUP: look for an existing event with the same name (case-
+    // insensitive) on the same date. If found, MERGE the new event's
+    // non-empty fields into it (only overwriting empty / shorter values).
+    // Common cases this handles:
+    //   - same event posted twice, second mention has a URL the first lacked
+    //   - first mention had no location, second has the venue address
+    //   - description is improved in a follow-up
+    const existing = this.findEventByNameDate(name, date);
+    if (existing) {
+      const merged = mergeEventFields(existing, {
+        startTime, endTime, endDate, location, description, url: urlClean,
+      });
+      if (Object.keys(merged).length > 0) {
+        this.updateEvent(existing.hash, merged);
+        console.log(`[save] merged update into "${existing.name}" on ${date} (fields: ${Object.keys(merged).join(", ")})`);
+      } else {
+        console.log(`[save] duplicate "${name}" on ${date} — no new info, skipping`);
+      }
+      return;
+    }
+
     const hash = EventStore.hashEvent(name, date, location || "");
-    const result = this.stmts.saveEvent.run(hash, name, date, startTime, endTime, endDate, location, description, url, category, sourceChat, sourceMessageId, sourceText);
+    const result = this.stmts.saveEvent.run(hash, name, date, startTime, endTime, endDate, location, description, urlClean, category, sourceChat, sourceMessageId, sourceText);
 
     // Fire-and-forget Airtable sync (only if a row was actually inserted)
     if (result.changes > 0) {
       const fields = toAirtableFields({
         hash, name, date, startTime, endTime, endDate, location,
-        description, url, category, sourceChat,
+        description, url: urlClean, category, sourceChat,
         favorited: false, createdAt: new Date().toISOString(),
       });
       airtableCreate(fields).then((recordId) => {
@@ -277,6 +379,8 @@ export class EventStore extends BaseStore {
     endTime?: string | null;
     endDate?: string | null;
     location?: string | null;
+    url?: string | null;
+    description?: string | null;
   }): boolean {
     const sets: string[] = [];
     const values: any[] = [];
@@ -286,6 +390,8 @@ export class EventStore extends BaseStore {
     if (fields.endTime !== undefined) { sets.push("end_time = ?"); values.push(fields.endTime); }
     if (fields.endDate !== undefined) { sets.push("end_date = ?"); values.push(fields.endDate); }
     if (fields.location !== undefined) { sets.push("location = ?"); values.push(fields.location); }
+    if (fields.url !== undefined) { sets.push("url = ?"); values.push(fields.url); }
+    if (fields.description !== undefined) { sets.push("description = ?"); values.push(fields.description); }
     if (sets.length === 0) return false;
     values.push(hash);
     const result = this.db
@@ -441,6 +547,45 @@ export class EventStore extends BaseStore {
       )
       .all(tenantId) as any[];
     return rows.map((r) => r.chat_name);
+  }
+
+  // ── Curated-events index ────────────────────────────────────────────────
+  /** Returns a Set of URLs curated by the given source (e.g., "dearcrisis-luma"). */
+  getCuratedUrls(source: string): Set<string> {
+    const rows = this.db
+      .prepare("SELECT url FROM curated_events WHERE source = ?")
+      .all(source) as any[];
+    return new Set(rows.map((r) => String(r.url)));
+  }
+
+  /** Returns a map url → array of sources that curated it. Used by /api/events
+   *  to tag each event with the curators that include it. */
+  getCuratorsByUrl(): Map<string, string[]> {
+    const rows = this.db
+      .prepare("SELECT url, source FROM curated_events")
+      .all() as any[];
+    const out = new Map<string, string[]>();
+    for (const r of rows) {
+      const url = String(r.url);
+      if (!out.has(url)) out.set(url, []);
+      out.get(url)!.push(String(r.source));
+    }
+    return out;
+  }
+
+  /** Replace the curated set for a single source (atomic). */
+  replaceCuratedForSource(source: string, entries: Array<{ url: string; lumaEventId?: string | null; name?: string | null; startsAt?: string | null }>): void {
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM curated_events WHERE source = ?").run(source);
+      const ins = this.db.prepare(
+        "INSERT OR IGNORE INTO curated_events (source, luma_event_id, url, name, starts_at) VALUES (?, ?, ?, ?, ?)"
+      );
+      for (const e of entries) {
+        if (!e.url) continue;
+        ins.run(source, e.lumaEventId || null, e.url, e.name || null, e.startsAt || null);
+      }
+    });
+    tx();
   }
 
   getGroupStats(): GroupStats[] {
