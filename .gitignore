@@ -10,3 +10,4 @@ dist/
 events-prod.db
 firebase.json
 .firebaserc
+.DS_Store

@@ -19,21 +19,10 @@ import { extractEvents } from "./extractor";
 import { verifyEventDates, fetchPageText, deduplicateEvents, DedupProgress } from "./verifier";
 import { startServer, BackfillProgress } from "./server";
 import { EventStore } from "./store";
-import { RelationshipStore } from "./apps/relationship/store";
-import { createRelationshipHandler, transcribeVoiceNote } from "./apps/relationship/handler";
 import { markProgressDone, markProgressError } from "./utils/progress";
-import { runDailyAnalysis, AnalyzeProgress } from "./apps/relationship/analyzer";
-import { createRelationshipRouter } from "./apps/relationship/routes";
-import { buildUpdateMessage, shouldSendUpdate } from "./apps/relationship/updater";
-import { MetacrisisStore } from "./apps/metacrisis/store";
-import { createMetacrisisHandler, categorizeUrl } from "./apps/metacrisis/handler";
-import { runDailyDigest, runWeeklySummary, processEventLinks, formatSummaryForWhatsApp, scrapeLinksMeta } from "./apps/metacrisis/summarizer";
-import { createMetacrisisRouter } from "./apps/metacrisis/routes";
 import { FriendsStore } from "./apps/friends/store";
 import { createFriendsHandler } from "./apps/friends/handler";
 import { createFriendsRouter, SendProgress } from "./apps/friends/routes";
-import { createRecordingRouter } from "./apps/recording/routes";
-import { createCallsRouter } from "./apps/calls/routes";
 
 // ── Event link enrichment ──
 
@@ -242,272 +231,7 @@ async function main() {
 
   // ── Initialize sub-apps ──
 
-  const relationshipStore = new RelationshipStore();
-  console.log("Relationship store initialized.");
-
   const appRouters: { path: string; router: any; authLevel?: "admin" | "auth" }[] = [];
-
-  // Relationship app: monitor private chat, transcribe voice notes, analyze communication
-  const relationshipAnalyzeProgress: AnalyzeProgress = {
-    active: false,
-    phase: "idle",
-    messageCount: 0,
-    currentDay: 0,
-    totalDays: 0,
-    log: [],
-  };
-  const relationshipAnalyze = () => runDailyAnalysis(relationshipStore, relationshipAnalyzeProgress);
-  whatsapp.addRawMessageListener(createRelationshipHandler(relationshipStore));
-
-  // Shared helper to find the relationship chat by ID (preferred) or name (fallback)
-  const getRelationshipChat = async (): Promise<any> => {
-    if (config.relationshipChatId) {
-      const allChats = await whatsapp.getClient().getChats();
-      const chat = allChats.find((c: any) => c.id?._serialized === config.relationshipChatId);
-      if (!chat) throw new Error(`Chat ID "${config.relationshipChatId}" not found in WhatsApp.`);
-      return chat;
-    }
-    const chat = await whatsapp.getChatByName(config.relationshipChatName);
-    if (!chat) throw new Error(`Chat "${config.relationshipChatName}" not found.`);
-    return chat;
-  };
-
-  const relationshipBackfill = async (): Promise<number> => {
-    const chat = await getRelationshipChat();
-    console.log(`[relationship-backfill] Fetching messages from "${chat.name}" (${chat.id?._serialized})...`);
-    const messages = await chat.fetchMessages({ limit: 10000 });
-
-    let saved = 0;
-    let transcribed = 0;
-    for (const msg of messages) {
-      const isPtt = (msg as any).type === "ptt";
-      if (!msg.body && !isPtt) continue;
-      if (relationshipStore.isDuplicate(msg.id._serialized)) continue;
-
-      const speaker = msg.fromMe ? "self" : "partner";
-
-      // For voice notes, try to download and transcribe
-      if (isPtt) {
-        let transcript = "";
-        try {
-          const media = await msg.downloadMedia();
-          if (media) {
-            transcript = await transcribeVoiceNote(media.data, media.mimetype);
-            if (transcript) transcribed++;
-          }
-        } catch (err: any) {
-          console.log(`[relationship-backfill] Voice transcription failed: ${err?.message || err}`);
-        }
-        relationshipStore.saveMessage({
-          id: msg.id._serialized,
-          speaker,
-          body: transcript ? "" : "[voice note - transcription failed]",
-          transcript,
-          timestamp: msg.timestamp,
-          type: "voice",
-        });
-      } else {
-        relationshipStore.saveMessage({
-          id: msg.id._serialized,
-          speaker,
-          body: msg.body || "",
-          transcript: "",
-          timestamp: msg.timestamp,
-          type: "text",
-        });
-      }
-      saved++;
-    }
-
-    console.log(`[relationship-backfill] Imported ${saved} messages (${transcribed} voice transcribed, ${messages.length - saved} skipped/duplicates).`);
-    return saved;
-  };
-
-  // Retro-transcribe: find voice messages with empty transcripts, re-fetch from WhatsApp, transcribe
-  const relationshipTranscribe = async (): Promise<number> => {
-    const untranscribed = relationshipStore.getUntranscribedVoiceMessages();
-    if (untranscribed.length === 0) {
-      console.log("[relationship-transcribe] No untranscribed voice messages found.");
-      return 0;
-    }
-
-    console.log(`[relationship-transcribe] Found ${untranscribed.length} untranscribed voice messages. Fetching from WhatsApp...`);
-
-    const chat = await getRelationshipChat();
-
-    // Fetch messages from WhatsApp to get access to downloadMedia
-    const waMessages = await chat.fetchMessages({ limit: 10000 });
-    const waMap = new Map<string, any>();
-    for (const m of waMessages) {
-      waMap.set(m.id._serialized, m);
-    }
-
-    let success = 0;
-    let failed = 0;
-    for (const dbMsg of untranscribed) {
-      const waMsg = waMap.get(dbMsg.id);
-      if (!waMsg) {
-        console.log(`[relationship-transcribe] Message ${dbMsg.id} not found in WhatsApp (may be too old)`);
-        failed++;
-        continue;
-      }
-
-      try {
-        const media = await waMsg.downloadMedia();
-        if (!media) {
-          console.log(`[relationship-transcribe] No media for ${dbMsg.id}`);
-          failed++;
-          continue;
-        }
-        const transcript = await transcribeVoiceNote(media.data, media.mimetype);
-        if (transcript) {
-          relationshipStore.updateTranscript(dbMsg.id, transcript);
-          console.log(`[relationship-transcribe] Transcribed: "${transcript.slice(0, 60)}..."`);
-          success++;
-        } else {
-          failed++;
-        }
-      } catch (err: any) {
-        console.log(`[relationship-transcribe] Failed ${dbMsg.id}: ${err?.message || err}`);
-        failed++;
-      }
-    }
-
-    console.log(`[relationship-transcribe] Done: ${success} transcribed, ${failed} failed out of ${untranscribed.length}.`);
-    return success;
-  };
-
-  // Send a WhatsApp message to the relationship chat
-  const relationshipSendUpdate = async (message: string): Promise<void> => {
-    const chat = await getRelationshipChat();
-    await chat.sendMessage(message);
-    console.log(`[relationship-update] Sent update to "${chat.name}" (${chat.id?._serialized})`);
-  };
-
-  appRouters.push({
-    path: "/api/relationship",
-    router: createRelationshipRouter(relationshipStore, relationshipAnalyze, relationshipBackfill, relationshipTranscribe, relationshipSendUpdate, relationshipAnalyzeProgress),
-    authLevel: "auth",
-  });
-
-  // Recording app: transcribe in-person conversations and import to relationship store
-  appRouters.push({
-    path: "/api/recording",
-    router: createRecordingRouter(relationshipStore),
-  });
-
-  // Metacrisis app: capture group messages, summarize, push to announcement channel
-  const metacrisisStore = new MetacrisisStore();
-  console.log("Metacrisis store initialized.");
-
-  const metacrisisHandler = createMetacrisisHandler(metacrisisStore);
-  whatsapp.addRawMessageListener(metacrisisHandler);
-
-  const pushToWhatsApp = async (date: string) => {
-    const summary = metacrisisStore.getSummary(date, "weekly");
-    if (!summary) throw new Error("No weekly summary for " + date);
-    const topics = JSON.parse(summary.key_topics_json || "[]");
-    const template = metacrisisStore.getSetting("format_template") || "{{summary}}";
-    const formatted = formatSummaryForWhatsApp(summary.summary, topics, date, template);
-
-    const chat = await whatsapp.getChatByName(config.metacrisisAnnouncementChat);
-    if (!chat) throw new Error(`Chat "${config.metacrisisAnnouncementChat}" not found`);
-    await chat.sendMessage(formatted);
-    console.log(`[metacrisis] Pushed summary for ${date} to ${config.metacrisisAnnouncementChat}`);
-  };
-
-  const URL_REGEX = /https?:\/\/[^\s<>"')\]]+/gi;
-  const metacrisisBackfill = async (): Promise<number> => {
-    const chat = await whatsapp.getChatByName(config.metacrisisChatName);
-    if (!chat) throw new Error(`Chat "${config.metacrisisChatName}" not found. Is WhatsApp connected?`);
-
-    const twoWeeksAgo = Math.floor(Date.now() / 1000) - 14 * 24 * 60 * 60;
-    console.log(`[metacrisis-backfill] Fetching messages from "${chat.name}" (last 2 weeks)...`);
-    const messages = await chat.fetchMessages({ limit: 5000 });
-
-    let saved = 0;
-    for (const msg of messages) {
-      if (msg.timestamp < twoWeeksAgo) continue;
-      if (!msg.body || msg.body.trim() === "") continue;
-      if (metacrisisStore.isDuplicate(msg.id._serialized)) continue;
-
-      let senderName = "";
-      try {
-        const contact = await msg.getContact();
-        senderName = contact?.pushname || contact?.name || (msg as any).author || "";
-      } catch {
-        senderName = (msg as any).author || "";
-      }
-
-      metacrisisStore.saveMessage({
-        id: msg.id._serialized,
-        sender: (msg as any).author || msg.from,
-        sender_name: senderName,
-        body: msg.body,
-        timestamp: msg.timestamp,
-      });
-      saved++;
-
-      // Extract links
-      const urls = msg.body.match(URL_REGEX);
-      if (urls) {
-        for (const url of urls) {
-          metacrisisStore.saveLink({
-            url,
-            category: categorizeUrl(url),
-            sender_name: senderName,
-            message_id: msg.id._serialized,
-            timestamp: msg.timestamp,
-          });
-        }
-      }
-    }
-
-    console.log(`[metacrisis-backfill] Imported ${saved} messages from last 2 weeks.`);
-    return saved;
-  };
-
-  const sendRawToAnnouncement = async (message: string) => {
-    const chat = await whatsapp.getChatByName(config.metacrisisAnnouncementChat);
-    if (!chat) throw new Error(`Chat "${config.metacrisisAnnouncementChat}" not found`);
-    await chat.sendMessage(message);
-    console.log(`[metacrisis] Pushed composed message to ${config.metacrisisAnnouncementChat}`);
-  };
-
-  const sendRawToCommunity = async (message: string) => {
-    const chat = await whatsapp.getChatByName(config.metacrisisChatName);
-    if (!chat) throw new Error(`Chat "${config.metacrisisChatName}" not found`);
-    await chat.sendMessage(message);
-    console.log(`[metacrisis] Pushed message to ${config.metacrisisChatName}`);
-  };
-
-  const sendRawToAdjacentEvents = async (message: string) => {
-    const chat = await whatsapp.getChatByName(config.metacrisisAdjacentEventsChat);
-    if (!chat) throw new Error(`Chat "${config.metacrisisAdjacentEventsChat}" not found`);
-    await chat.sendMessage(message);
-    console.log(`[metacrisis] Pushed message to ${config.metacrisisAdjacentEventsChat}`);
-  };
-
-  appRouters.push({
-    path: "/api/metacrisis",
-    router: createMetacrisisRouter(
-      metacrisisStore,
-      () => runWeeklySummary(metacrisisStore),
-      () => runDailyDigest(metacrisisStore),
-      pushToWhatsApp,
-      metacrisisBackfill,
-      () => processEventLinks(metacrisisStore),
-      (metacrisisHandler as any).getDiagnostics,
-      sendRawToAnnouncement,
-      sendRawToCommunity,
-      sendRawToAdjacentEvents
-    ),
-  });
-
-  // Auto-scrape any unscraped links on startup (picks up new links + retries failures)
-  scrapeLinksMeta(metacrisisStore).then((n) => {
-    if (n > 0) console.log(`[metacrisis] Startup scrape: ${n} links scraped.`);
-  }).catch((err) => console.error(`[metacrisis] Startup scrape failed:`, err?.message || err));
 
   // Friends/Network app: monitor private chats + small groups, track interaction frequency
   const friendsStore = new FriendsStore();
@@ -605,63 +329,16 @@ async function main() {
     return totalSaved;
   };
 
-  const friendsSendMessage = async (
-    contactIds: string[],
-    message: string,
-    media: { base64: string; mimetype: string; filename: string } | null
-  ): Promise<void> => {
-    friendsSendProgress.active = true;
-    friendsSendProgress.phase = "sending";
-    friendsSendProgress.total = contactIds.length;
-    friendsSendProgress.sent = 0;
-    friendsSendProgress.failed = 0;
-    friendsSendProgress.errorMessage = undefined;
-
-    if (!whatsapp.isConnected()) {
-      console.error("[friends-send] WhatsApp client not connected");
-      friendsSendProgress.failed = contactIds.length;
-      friendsSendProgress.errorMessage = "WhatsApp client not connected. Check server logs.";
-      markProgressError(friendsSendProgress, new Error("WhatsApp not connected"));
-      return;
-    }
-
-    const allChats = await whatsapp.getClient().getChats();
-    const { MessageMedia } = await import("whatsapp-web.js");
-
-    for (const contactId of contactIds) {
-      try {
-        const chat = allChats.find((c: any) => c.id._serialized === contactId);
-        if (!chat) {
-          console.log(`[friends-send] Chat not found for ${contactId}, skipping`);
-          friendsSendProgress.failed++;
-          friendsSendProgress.errorMessage = `Chat not found for ${contactId}`;
-          continue;
-        }
-
-        if (media) {
-          const mediaObj = new MessageMedia(media.mimetype, media.base64, media.filename);
-          await chat.sendMessage(mediaObj, { caption: message });
-        } else {
-          await chat.sendMessage(message);
-        }
-
-        friendsSendProgress.sent++;
-        console.log(`[friends-send] Sent to "${chat.name}" (${friendsSendProgress.sent}/${friendsSendProgress.total})`);
-
-        // Small delay between sends to avoid rate-limiting
-        await new Promise(r => setTimeout(r, 2000));
-      } catch (err: any) {
-        console.error(`[friends-send] Failed for ${contactId}:`, err?.message || err);
-        friendsSendProgress.failed++;
-        friendsSendProgress.errorMessage = err?.message || "Send failed";
-      }
-    }
-
-    if (friendsSendProgress.failed > 0 && friendsSendProgress.sent === 0) {
-      markProgressError(friendsSendProgress, new Error(friendsSendProgress.errorMessage || "All sends failed"));
-    } else {
-      markProgressDone(friendsSendProgress);
-    }
+  // Receive-only build: the messaging portal is deliberately not wired to a
+  // real sender. The route layer rejects these requests before they get here
+  // (see blockedOutbound in apps/friends/routes.ts) and the whatsapp-web.js
+  // client refuses sends outright, so this is the third and last line of
+  // defense rather than the only one.
+  const friendsSendMessage = async (contactIds: string[]): Promise<void> => {
+    const msg =
+      "Outbound messaging is disabled in this build — nothing was sent.";
+    console.warn(`[friends-send] Blocked send to ${contactIds.length} recipient(s).`);
+    markProgressError(friendsSendProgress, new Error(msg));
   };
 
   const friendsFetchHistory = async (contactId: string): Promise<number> => {
@@ -711,11 +388,6 @@ async function main() {
     router: createFriendsRouter(friendsStore, friendsScan, friendsBackfill, friendsSendMessage, friendsSendProgress, friendsFetchHistory),
   });
 
-  appRouters.push({
-    path: "/api/calls",
-    router: createCallsRouter(friendsStore),
-  });
-
   startServer({
     store,
     statusChecker: () => ({ whatsappConnected: whatsapp.isConnected() }),
@@ -742,54 +414,6 @@ async function main() {
   });
 
   whatsapp.setGroupBlockedCheck((chatName: string) => store.isGroupBlocked(chatName));
-
-  // Schedule daily relationship analysis (midnight)
-  scheduleDailyTask(config.analysisHour, async () => {
-    console.log("[scheduler] Running daily relationship analysis...");
-    await relationshipAnalyze();
-  });
-
-  // Schedule daily update send (configurable hour, default 5 PM)
-  const scheduleUpdateSend = () => {
-    const sendHour = parseInt(relationshipStore.getSetting("update_send_hour") || "17", 10);
-    const now = new Date();
-    const next = new Date(now);
-    next.setHours(sendHour, 0, 0, 0);
-    if (next <= now) next.setDate(next.getDate() + 1);
-
-    const delay = next.getTime() - now.getTime();
-    console.log(`[scheduler] Next relationship update send in ${(delay / 3600000).toFixed(1)}h at ${next.toISOString()}`);
-
-    setTimeout(async () => {
-      try {
-        if (shouldSendUpdate(relationshipStore)) {
-          const freq = (relationshipStore.getSetting("update_frequency") || "daily") as "daily" | "weekly";
-          const message = await buildUpdateMessage(relationshipStore, freq);
-          if (message) {
-            await relationshipSendUpdate(message);
-            relationshipStore.setSetting("update_last_sent", new Date().toISOString());
-            console.log(`[scheduler] Sent ${freq} relationship update.`);
-          }
-        }
-      } catch (err: any) {
-        console.error(`[scheduler] Failed to send relationship update:`, err?.message || err);
-      }
-      scheduleUpdateSend(); // reschedule, re-reading the hour from settings
-    }, delay);
-  };
-  scheduleUpdateSend();
-
-  // Schedule metacrisis daily digest at 9AM
-  scheduleDailyTask(9, async () => {
-    console.log("[scheduler] Running metacrisis daily digest...");
-    await runDailyDigest(metacrisisStore);
-  });
-
-  // Schedule metacrisis weekly summary (Sunday at midnight)
-  scheduleWeeklyTask(0, 0, async () => {
-    console.log("[scheduler] Running metacrisis weekly summary...");
-    await runWeeklySummary(metacrisisStore);
-  });
 
   // Schedule weekly cache cleanup (Sunday at 3 AM)
   scheduleWeeklyTask(0, 3, async () => {
@@ -827,31 +451,6 @@ async function main() {
 
     console.log(`[cleanup] Cleared ${cleared} cache directories.`);
   });
-
-  // ── Periodic relationship auto-analysis ──
-  // Every 12 hours, reset today's analyzed flags and re-analyze
-  // so the dashboard reflects the latest messages.
-  const AUTO_ANALYZE_INTERVAL = 12 * 60 * 60 * 1000; // 12 hours
-  setInterval(async () => {
-    if (relationshipAnalyzeProgress.active) {
-      console.log("[auto-analyze] Analysis already in progress, skipping.");
-      return;
-    }
-
-    // Reset today's messages so re-analysis includes new ones
-    const resetCount = relationshipStore.resetTodayAnalyzedFlags();
-    const unanalyzedCount = relationshipStore.getUnanalyzedCount();
-
-    if (unanalyzedCount === 0) return; // Nothing to analyze
-
-    console.log(`[auto-analyze] ${unanalyzedCount} unanalyzed messages (${resetCount} from today reset). Starting auto-analysis...`);
-    try {
-      await relationshipAnalyze();
-      console.log("[auto-analyze] Auto-analysis complete.");
-    } catch (err: any) {
-      console.error("[auto-analyze] Failed:", err?.message || err);
-    }
-  }, AUTO_ANALYZE_INTERVAL);
 
   // ── Periodic deduplication every 48 hours ──
   const DEDUP_INTERVAL = 48 * 60 * 60 * 1000; // 48 hours

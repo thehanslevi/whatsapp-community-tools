@@ -65,7 +65,39 @@ export class WhatsAppClient {
     this.setupEventHandlers();
   }
 
+  /**
+   * Receive-only guard.
+   *
+   * Every outbound path in whatsapp-web.js funnels through
+   * `client.sendMessage` — `Chat.sendMessage`, `Message.reply`,
+   * `Channel.sendMessage`, and `GroupNotification.reply` all delegate to it.
+   * Overriding it on the instance is therefore a single chokepoint that also
+   * covers any send path added later, including ones that reach the raw
+   * client via `getClient()`.
+   *
+   * Installed from `setupEventHandlers`, so it re-arms on every client
+   * construction, including reconnects and start-up retries.
+   */
+  private installOutboundGuard() {
+    if (config.allowOutboundMessages) {
+      console.warn(
+        "[outbound] ALLOW_OUTBOUND_MESSAGES=true — this process CAN send WhatsApp messages."
+      );
+      return;
+    }
+    (this.client as any).sendMessage = async (to: any) => {
+      throw new Error(
+        `[outbound-blocked] Refused to send a WhatsApp message to ${to}. ` +
+          `This build is receive-only.`
+      );
+    };
+  }
+
   private setupEventHandlers() {
+    // Re-armed here rather than at each `new Client(...)` site: every
+    // client construction calls this, so the guard cannot be dropped by
+    // a future code path that builds a client and forgets to install it.
+    this.installOutboundGuard();
     this.client.on("qr", (qr) => {
       console.log("\nScan this QR code with your WhatsApp app:\n");
       qrcode.generate(qr, { small: true });

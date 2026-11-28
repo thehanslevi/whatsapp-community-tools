@@ -1,6 +1,21 @@
 import { Router, Request, Response } from "express";
 import crypto from "crypto";
 import { FriendsStore } from "./store";
+import { config } from "../../config";
+
+/**
+ * Refuse any request that would put a message on the wire (WhatsApp or
+ * iMessage) while the build is receive-only. Returns true when the request
+ * has been rejected and the caller should stop.
+ */
+function blockedOutbound(res: Response): boolean {
+  if (config.allowOutboundMessages) return false;
+  res.status(403).json({
+    error:
+      "Outbound messaging is disabled. This build reads your chats but never sends on your behalf.",
+  });
+  return true;
+}
 
 export interface SendProgress {
   active: boolean;
@@ -435,6 +450,7 @@ export function createFriendsRouter(
   // ── Messaging Portal ──
 
   router.post("/send", async (req: Request, res: Response) => {
+    if (blockedOutbound(res)) return;
     if (sendProgress.active) {
       res.status(409).json({ error: "Send already in progress" });
       return;
@@ -478,6 +494,7 @@ export function createFriendsRouter(
 
   // Send iMessage via bridge (queues task for local Mac bridge to execute)
   router.post("/send-imessage", (req: Request, res: Response) => {
+    if (blockedOutbound(res)) return;
     const { phone, message } = req.body;
     if (!phone || !message) {
       res.status(400).json({ error: "phone and message required" });

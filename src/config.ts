@@ -54,8 +54,16 @@ export const config = {
   metacrisisAdjacentEventsChat: process.env.METACRISIS_ADJACENT_EVENTS_CHAT || "",
   // WhatsApp ID → display name overrides (JSON string in env)
   senderNameOverrides: parseJsonRecord(process.env.SENDER_NAME_OVERRIDES),
-  // Own WhatsApp phone number (used to guard against self-routing in @lid resolution)
-  selfPhone: process.env.SELF_PHONE || "17025762390",
+  // Own WhatsApp phone number, digits only (used to guard against self-routing
+  // in @lid resolution). Leave empty to skip the self check.
+  selfPhone: process.env.SELF_PHONE || "",
+  // ── Outbound kill switch ──
+  // This build is receive-only: it reads WhatsApp, it never writes back.
+  // Enforced at the whatsapp-web.js client (the single chokepoint every send
+  // path delegates to) and again at each HTTP route that could trigger a send.
+  // Flipping this to true re-arms real message sending — don't do it casually.
+  allowOutboundMessages:
+    (process.env.ALLOW_OUTBOUND_MESSAGES || "false").toLowerCase() === "true",
   // Daily analysis/summary hour (0-23, local time)
   analysisHour: parseInt(process.env.ANALYSIS_HOUR || "0", 10),
 };

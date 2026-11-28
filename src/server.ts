@@ -87,9 +87,12 @@ export function startServer(opts: ServerOptions): void {
     "whatsapp.vonwongdaily.com": "vonwong",
     "events.dearcrisis.com": "dearcrisis",
   };
+  // Unmapped hosts (localhost included) fall back to this tenant. Override
+  // with TENANT_ID in .env if you ever run more than one view over the DB.
+  const DEFAULT_TENANT = process.env.TENANT_ID || "local";
   app.use((req, _res, next) => {
     const host = (req.headers.host || "").split(":")[0].toLowerCase();
-    (req as any).tenant = HOST_TO_TENANT[host] || "vonwong";
+    (req as any).tenant = HOST_TO_TENANT[host] || DEFAULT_TENANT;
     next();
   });
 
@@ -126,6 +129,14 @@ export function startServer(opts: ServerOptions): void {
     image: string;
     themeColor: string;
   }> = {
+    local: {
+      title: process.env.SITE_TITLE || "NYC Events",
+      description:
+        process.env.SITE_DESCRIPTION ||
+        "NYC events pulled out of my WhatsApp groups.",
+      image: "",
+      themeColor: "#0f0f0f",
+    },
     vonwong: {
       title: "Von Wong NYC-Based Events",
       description: "Curated NYC events scraped from WhatsApp groups across community, climate, somatic, dance, learning, and systems-change scenes.",
@@ -142,8 +153,8 @@ export function startServer(opts: ServerOptions): void {
 
   const PUBLIC_DIR = path.resolve(process.cwd(), "public");
   app.get(["/", "/index.html"], (req, res, next) => {
-    const tenantId: string = (req as any).tenant || "vonwong";
-    const meta = TENANT_META[tenantId] || TENANT_META.vonwong;
+    const tenantId: string = (req as any).tenant || DEFAULT_TENANT;
+    const meta = TENANT_META[tenantId] || TENANT_META.local;
     const host = (req.headers.host || "").split(":")[0].toLowerCase();
     const origin = host ? `https://${host}` : "";
 
@@ -229,7 +240,7 @@ export function startServer(opts: ServerOptions): void {
   // Per-tenant filter: hide events whose source_chat is in this tenant's
   // soft block list. Cheap — block lists are small (tens of entries).
   const filterForTenant = (req: any, events: any[]) => {
-    const tenantId: string = req.tenant || "vonwong";
+    const tenantId: string = req.tenant || DEFAULT_TENANT;
     const blocked = new Set(store.getBlockedGroupsForTenant(tenantId));
     if (blocked.size === 0) return events;
     return events.filter((e) => !blocked.has(e.sourceChat));
@@ -320,7 +331,7 @@ export function startServer(opts: ServerOptions): void {
   // current tenant so the dashboard's group-management UI reflects that
   // tenant's view, not the global one.
   app.get("/api/stats", (req, res) => {
-    const tenantId: string = (req as any).tenant || "vonwong";
+    const tenantId: string = (req as any).tenant || DEFAULT_TENANT;
     const blocked = new Set(store.getBlockedGroupsForTenant(tenantId));
     const groupStats = store.getGroupStats().map((g: any) => ({
       ...g,
@@ -373,7 +384,7 @@ export function startServer(opts: ServerOptions): void {
       res.json(store.getBlockedGroups());
       return;
     }
-    const tenantId: string = (req as any).tenant || "vonwong";
+    const tenantId: string = (req as any).tenant || DEFAULT_TENANT;
     res.json(store.getBlockedGroupsForTenant(tenantId));
   });
 
@@ -381,7 +392,7 @@ export function startServer(opts: ServerOptions): void {
   // for other tenants and stays in the DB).
   app.post("/api/groups/:chatName/block", requireAdmin, (req, res) => {
     const chatName = decodeURIComponent(req.params.chatName as string);
-    const tenantId: string = (req as any).tenant || "vonwong";
+    const tenantId: string = (req as any).tenant || DEFAULT_TENANT;
     store.blockGroupForTenant(tenantId, chatName);
     res.json({ chatName, tenant: tenantId, blocked: true });
   });
@@ -389,7 +400,7 @@ export function startServer(opts: ServerOptions): void {
   // Unblock a group for the current tenant.
   app.delete("/api/groups/:chatName/block", requireAdmin, (req, res) => {
     const chatName = decodeURIComponent(req.params.chatName as string);
-    const tenantId: string = (req as any).tenant || "vonwong";
+    const tenantId: string = (req as any).tenant || DEFAULT_TENANT;
     store.unblockGroupForTenant(tenantId, chatName);
     res.json({ chatName, tenant: tenantId, blocked: false });
   });
@@ -664,21 +675,29 @@ export function startServer(opts: ServerOptions): void {
       { name: "Collective Sensemaking: Weekly Zoom Circle", date: d(3), startTime: "20:00", endTime: "21:30", location: "Zoom", description: "Weekly online gathering for collective sensemaking and meaning-making. Open to all. Zoom link shared in group.", category: "online", sourceChat: "NYC Systems Thinkers" },
     ];
 
-    let added = 0;
+    // saveEvent's quality gate rejects anything without a URL, so seed rows
+    // need a placeholder one or nothing lands. Count what actually persisted
+    // rather than what we attempted — the gate can drop rows silently.
+    const before = store.getTotalStats().totalEvents;
+    let attempted = 0;
     for (const s of samples) {
       if (!store.isEventDuplicate(s.name, s.date, s.location || "")) {
+        const slug = s.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
         store.saveEvent(
           s.name, s.date, s.startTime || null, s.endTime || null,
           (s as any).endDate || null, s.location || null,
-          s.description || "", null, s.category,
+          s.description || "", `https://example.com/sample-event/${slug}`, s.category,
           s.sourceChat || "Seed Data", "seed",
           `[Sample] ${s.name} - ${s.description || ""}`
         );
-        added++;
+        attempted++;
       }
     }
+    const added = store.getTotalStats().totalEvents - before;
 
-    res.json({ message: `Seeded ${added} sample events (${samples.length - added} already existed).` });
+    res.json({
+      message: `Seeded ${added} sample events (${samples.length - attempted} already existed, ${attempted - added} rejected by the quality gate).`,
+    });
   });
 
   // ── Disk usage & cleanup ──
